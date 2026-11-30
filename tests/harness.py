@@ -102,9 +102,12 @@ class Estate:
 
     def fake_calls(self) -> list:
         import json
-        if not self.log.exists():
-            return []
-        return [json.loads(l) for l in self.log.read_text().splitlines() if l.strip()]
+        rows = []
+        # a sealed seat cannot write the log: its fake worker records the call in its scratch directory
+        for f in [self.log, *sorted(self.tmp.rglob("tmp/fake-calls.jsonl"))]:
+            if f.exists():
+                rows += [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+        return sorted(rows, key=lambda r: r.get("ts", 0))
 
 
 def wait_for(pred, timeout=30, every=0.1):

@@ -40,6 +40,7 @@ FAKE directives (in the brief task text):
   FAKE: record                  append argv+env facts to $FAKE_LOG
   FAKE: fix-surface <path>      overwrite path with register-passing text (rewrite path)
   FAKE: quota                   emit a subscription usage-limit refusal; exit 1
+                                (env FAKE_QUOTA_NOISE=N prints N diagnostic lines after it; FAKE_EXIT_ZERO_QUOTA=1 exits 0)
   FAKE: quota-on-model <substr> same as `quota`, but only when --model contains substr
 
 Env FAKE_REQUIRE_AGENT=1: a claude invocation exits 1 with "--agent 'X' not found" unless
@@ -253,13 +254,20 @@ def main():
         except (OSError, json.JSONDecodeError):
             pass
     if log:
-        with open(log, "a") as f:
-            f.write(json.dumps({"agent": agent, "model": model, "variant": variant or None, "cwd": cwd,
+        row = json.dumps({"ts": time.time_ns(), "agent": agent, "model": model, "variant": variant or None, "cwd": cwd,
                                 "argv": argv,
                                 "ITEM": env.get("ITEM"), "LANE": env.get("LANE"), "LANE_OUT": env.get("LANE_OUT"),
                                 "REVIEW_OUT": env.get("REVIEW_OUT"), "GIT_CEILING": env.get("GIT_CEILING_DIRECTORIES"), "PATH": env.get("PATH"), "retry": is_retry, "brief_len": len(brief),
                                 "brief": brief, "cli": MODE, "invocation": invocation,
-                                "agent_src": agent_src, "agent_never_commit": "NEVER commit" in agent_prompt}) + "\n")
+                                "agent_src": agent_src, "agent_never_commit": "NEVER commit" in agent_prompt}) + "\n"
+        try:
+            with open(log, "a") as f:
+                f.write(row)
+        except OSError:
+            # a sealed seat can write nothing but its scratch directory (the log is read-only to
+            # it): the call is recorded there, and the harness merges the rows by timestamp
+            with open(os.path.join(env.get("TMPDIR") or "/tmp", "fake-calls.jsonl"), "a") as f:
+                f.write(row)
 
     emit_start(model)
     directives = re.findall(r"^\s*(?:- )?FAKE:\s*(.+?)\s*$", brief, flags=re.M)
@@ -396,7 +404,9 @@ def main():
             pass
         elif cmd == "quota":
             emit_quota_error()
-            sys.exit(1)
+            for i in range(int(env.get("FAKE_QUOTA_NOISE") or 0)):  # diagnostics written after the refusal
+                print(f"diagnostic line {i} " + "x" * 80, flush=True)
+            sys.exit(0 if env.get("FAKE_EXIT_ZERO_QUOTA") else 1)
     emit_text(text_out)
     emit_finish(text_out, code)
     sys.exit(code)

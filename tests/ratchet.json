@@ -1,5 +1,5 @@
 {
- "min_tests": 320,
+ "min_tests": 322,
  "required": [
   "adopt_does_not_touch_execution_state",
   "adopt_refusals",
@@ -8,6 +8,8 @@
   "after_runs_independent_phases_concurrently",
   "agy_argv_carries_effort_in_the_model_id_and_the_brief_goes_on_stdin",
   "agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable",
+  "agy_deny_rules_follow_the_seats_tool_grants",
+  "agy_quota_stop_survives_a_zero_exit_and_trailing_diagnostics",
   "agy_transcript_yields_commands_final_message_and_failure",
   "agy_usage_limit_is_a_deliberate_stop_with_the_reset_time",
   "agy_usage_never_negative_and_cache_is_not_subtracted",

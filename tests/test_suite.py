@@ -4665,7 +4665,7 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
     reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
     roles_mod.validate(reg)
     assert roles_mod.seat("reviewer-b", reg)["cli"] == "agy" and reg["roles"]["reviewer-b"]["sealed"]
-    assert dsp.bwrap_usable(), "bubblewrap is required for sealed agy seats"
+    assert dsp.bwrap_usable(overlay=True), "bubblewrap is required for sealed agy seats"
     real_git = shutil.which("git")
     with Estate() as E:
         repo, arm, g = _repo_with_arm_dir(E)
@@ -4692,7 +4692,7 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
         assert r.returncode == 0 and _repo_state(repo) != before, r.stderr
         # a missing bubblewrap fails the sealed seat closed: it never runs unconfined
         orig, n_calls = dsp.bwrap_usable, len(E.fake_calls())
-        dsp.bwrap_usable = lambda: False
+        dsp.bwrap_usable = lambda *a, **k: False
         try:
             res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o3",
                                    timeout=30, reg=reg)
@@ -4710,6 +4710,41 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
             dsp.run_dispatch(brief="FAKE: say hi\n", role="reviewer-a", cwd=repo, out_dir=E.tmp / ("o-" + model),
                              timeout=30, model=model, effort="high", reg=roles_mod.load())
             assert "--ro-bind" not in E.fake_calls()[-1]["argv"]
+
+
+@test
+def agy_deny_rules_follow_the_seats_tool_grants():
+    reg = roles_mod.load()
+    ext = [f"command({' '.join(roles_mod._prefix_tokens(p))})" for p in roles_mod.EXTERNAL_CHANNEL_PATTERNS]
+    for role, x in reg["roles"].items():
+        deny = roles_mod.agy_settings(role, reg)["permissions"]["deny"]
+        assert deny[:len(ext)] == ext, role  # no seat posts to external channels
+        assert ("write_file(/)" in deny) == (not x["tools"].get("edit")), (role, deny)  # as Claude denies Edit/Write
+    assert "write_file(/)" in roles_mod.agy_settings("reviewer-b", reg)["permissions"]["deny"]
+    assert "write_file(/)" not in roles_mod.agy_settings("researcher", reg)["permissions"]["deny"]
+
+
+@test
+def agy_quota_stop_survives_a_zero_exit_and_trailing_diagnostics():
+    quota = json.dumps({"event": "result", "result": {"status": "ERROR", "response": "", "finished_reason": "error",
+        "error": "RESOURCE_EXHAUSTED: You have exhausted your quota on this model. Your quota resets in 4 hours."}})
+    noise = "\n".join(f"diagnostic line {i} " + "x" * 80 for i in range(60))  # far more than the old 2,000-char tail
+    assert dsp.quota_reset(quota + "\n" + noise) == "resets in 4 hours"
+    assert dsp.quota_reset(noise + "\nthe doc says resets at midnight\n" + quota) == "resets in 4 hours"
+    with Estate() as E:
+        t = E.tmp / "t.jsonl"
+        t.write_text(quota + "\n" + noise + "\n")
+        p = dsp.parse_transcript(t)
+        assert p["quota"] and p["agy_failed"] and "resets in 4 hours" in dsp.quota_reset(p["raw"])
+        # the fake worker exits 0 with the failed result: still the deliberate stop, reset time kept
+        os.environ["FAKE_EXIT_ZERO_QUOTA"], os.environ["FAKE_QUOTA_NOISE"] = "1", "60"
+        try:
+            res = dsp.run_dispatch(brief="FAKE: quota\n", role="fast-worker", cwd=E.work,
+                                   out_dir=E.tmp / "q0", timeout=30, model="gemini-4-hydrogen", effort="low",
+                                   reg=roles_mod.load())
+        finally:
+            del os.environ["FAKE_EXIT_ZERO_QUOTA"], os.environ["FAKE_QUOTA_NOISE"]
+        assert res.outcome == "quota" and "resets in 4 hours" in res.error, res.as_row()
 
 
 @test
@@ -4804,7 +4839,7 @@ def trial_google_arm_for_a_claude_seat_and_claude_arm_for_a_google_seat():
 
 @test
 def agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable():
-    assert dsp.bwrap_usable(), "bubblewrap is required for sealed agy seats"
+    assert dsp.bwrap_usable(overlay=True), "bubblewrap is required for sealed agy seats"
     with Estate() as E:
         home = E.tmp / "home"
         state = home / ".gemini" / "antigravity-cli"
@@ -4818,21 +4853,42 @@ def agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable():
                  "    except OSError:\n        print(n, 'R')\n")
         names = [state / "conversation.db", state / "builtin" / "x", state / "settings.json",
                  home / ".gemini" / "settings.json", home / ".gemini" / "gemini-credentials.json", home / "stray", cwd / "f", tmp / "f"]
-        for sealed, expect in ((True, {"conversation.db": "W", "x": "R", "settings.json": "R", "gemini-credentials.json": "R",
-                                       "stray": "R", "f": "R"}),
+        for sealed, expect in ((True, {"conversation.db": "W", "x": "W", "settings.json": "W", "gemini-credentials.json": "R",
+                                       "stray": "R", "f": "R"}),  # state: writes into the throwaway overlay
                                (False, {"conversation.db": "W", "x": "R", "settings.json": "R", "gemini-credentials.json": "R",
                                         "stray": "R", "f": "W"})):
             argv = dsp.bwrap_argv([sys.executable, "-c", probe, *map(str, names)], cwd=cwd, tmp_dir=tmp, home=str(home),
                                   cli="agy", sealed=sealed)
             r = subprocess.run(argv, capture_output=True, text=True)
+            # a sealed seat's state is a throwaway overlay: the write "works" for the CLI, and is gone afterwards
+            assert (state / "conversation.db").exists() == (not sealed), (sealed, r.stderr)
+            (state / "conversation.db").unlink(missing_ok=True)
+            assert not (state / "builtin" / "x").exists() and (state / "settings.json").read_text() == "{}", sealed
             got = dict(l.rsplit(" ", 1) for l in r.stdout.splitlines())
             for n in names:
                 want = expect[n.name]
+                if n == home / ".gemini" / "settings.json":
+                    want = "R"  # the CLI's configuration outside its state directory is never writable
                 if n.parent == tmp:
                     want = "W"  # the scratch directory is always writable
                 elif n.parent == cwd:
                     want = "R" if sealed else "W"
                 assert got[str(n)] == want, (sealed, n, got, r.stderr)
+        # a sealed seat honours no PIPELINE_TRIAL_RW (an unsealed arm does); the shared state is never bound
+        extra = E.tmp / "extra"
+        extra.mkdir()
+        os.environ["PIPELINE_TRIAL_RW"] = str(extra)
+        try:
+            sealed_argv = dsp.bwrap_argv(["true"], cwd=cwd, tmp_dir=tmp, home=str(home), cli="agy", sealed=True)
+            arm_argv = dsp.bwrap_argv(["true"], cwd=cwd, tmp_dir=tmp, home=str(home), cli="agy")
+        finally:
+            os.environ["PIPELINE_TRIAL_RW"] = str(E.log)
+        assert str(extra) not in sealed_argv and str(extra) in arm_argv
+        assert str(state) in sealed_argv and ["--bind", str(state), str(state)] != sealed_argv[sealed_argv.index("--bind"):][:3] \
+            and "--tmp-overlay" in sealed_argv
+        for i, a in enumerate(sealed_argv):
+            if a == "--bind":
+                assert sealed_argv[i + 1] in (str(tmp.resolve()),), sealed_argv[i:i + 3]
         # the Claude profile is unchanged by the agy one
         argv = dsp.bwrap_argv(["true"], cwd=cwd, tmp_dir=tmp, home=str(home))
         assert str(cwd.resolve()) in argv and str(state) not in argv

@@ -106,16 +106,23 @@ Checked against the installed binary (`agy --help`, `agy models`):
 - Unsealed seats run with `--dangerously-skip-permissions` (headless agy cannot prompt) and
   the external-posting patterns as `--settings` deny rules, which agy still enforces under
   that flag (verified: a denied `gh pr comment` is refused and the next command runs).
-  agy cannot limit its tools to a role's tool list; a seat can use all of them (shell, file
-  edits, `search_web`, `read_url_content`).
+  A seat whose registry grant has `edit: false` also gets the deny rule `write_file(/)`, which
+  agy applies to all its file-writing tools (verified: write_to_file and the edit tools are
+  refused). Limit: agy has no switch for its web tools (`search_web`, `read_url_content`);
+  deny rules do not reach them (tried: `search_web`, `read_url_content`, `read_url(*)`, and the
+  `hooks` and tool-list settings keys, which `--settings` rejects). `webfetch: false` is
+  therefore not enforceable on an agy seat; the role prompt is all that says so.
 - agy has no read-only mode the pipeline can rely on: its `--sandbox` is a terminal sandbox
   (shell commands only, not its file tools) and `--mode` (accept-edits, auto, plan) is a
   permission mode, not a filesystem barrier; neither was tested as a barrier. A sealed seat (a reviewer or scorer) and every trial arm therefore
   run inside the bubblewrap mount namespace used for Claude trial arms: the whole filesystem
   is read-only except the seat's scratch directory (its `TMPDIR`, `<out>/tmp`) and agy's own
   state, `~/.gemini/antigravity-cli` (with its `builtin`, `plugins`, `skills`, `settings.json`,
-  `hooks.json` and `mcp_config.json` read-only). A sealed seat's working directory is
-  read-only, so it can neither write the repository nor commit (`Read-only file system`);
+  `hooks.json` and `mcp_config.json` read-only) for an unsealed trial arm. A sealed seat gets
+  nothing else writable: agy needs a writable state directory to start, so the operator's real
+  one is mounted as a throwaway overlay (reads see the real sign-in; writes are discarded when
+  the seat exits), and `PIPELINE_TRIAL_RW` extras are not honoured. A sealed seat's working
+  directory is read-only, so it can neither write the repository nor commit (`Read-only file system`);
   a trial arm's is writable and sits below the repository, with the git shim and
   `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
   dispatch fails closed. Reads, network and the process table are untouched, so the
@@ -123,7 +130,9 @@ Checked against the installed binary (`agy --help`, `agy models`):
 - The final message is the review record or the CAPTURE JSON, exactly as for Codex.
 - A `result` (or `error` event) whose error names a quota (`You have exhausted your quota on
   this model.`, `RESOURCE_EXHAUSTED`) is a usage limit: a deliberate stop, no fallback model.
-  A reset time is reported when the text gives one (`resets in ...`, `reset after ...`).
+  A reset time is reported when the text gives one (`resets in ...`, `reset after ...`), read from
+  the refusing event's own error. The stop holds whatever the exit code (agy can exit 0 with a
+  failed `result`) and however much diagnostic output follows.
 
 ## Interactive seat
 

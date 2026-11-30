@@ -324,10 +324,18 @@ def _prefix_tokens(pattern: str) -> list:
 
 def agy_settings(role: str, reg: dict) -> dict:
     """agy session settings: workers run with --dangerously-skip-permissions (agy's headless
-    mode cannot prompt), so external-channel posting is refused by explicit deny rules,
-    which agy still applies under that flag (verified: a denied `gh pr comment` is refused
-    while the next command runs)."""
-    return {"permissions": {"deny": [f"command({' '.join(_prefix_tokens(p))})" for p in EXTERNAL_CHANNEL_PATTERNS]}}
+    mode cannot prompt), so what a seat may not do is refused by explicit deny rules, which agy
+    still applies under that flag (verified against the real binary): external-channel posting
+    for every seat, and agy's file-writing tools (`write_file(/)` covers write_to_file, the edit
+    tools and sed_file) for a seat whose registry grant has edit=false, as the Claude seats deny
+    Edit/Write/NotebookEdit. agy has no switch for its web tools (`search_web`, `read_url_content`):
+    deny rules do not reach them, so webfetch=false cannot be enforced on an agy seat; the role
+    prompt is all that says so (see docs/WORKER-COMPATIBILITY.md)."""
+    s = seat(role, reg)
+    deny = [f"command({' '.join(_prefix_tokens(p))})" for p in EXTERNAL_CHANNEL_PATTERNS]
+    if not s["tools"].get("edit"):
+        deny.append("write_file(/)")
+    return {"permissions": {"deny": deny}}
 
 
 def codex_rules() -> str:

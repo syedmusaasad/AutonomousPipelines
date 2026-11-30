@@ -17,7 +17,7 @@ no agent files. Sealed Codex seats run in the read-only sandbox; unsealed ones r
 outside it (workspace-write makes .git read-only) under the generated execpolicy rules.
 agy has no read-only mode that holds (its file tools are not confined by --sandbox or --mode),
 so a sealed agy seat, and every agy trial arm, runs inside the bubblewrap mount namespace
-(bwrap_argv): sealed = nothing writable but its scratch directory and agy's own state; an arm
+(bwrap_argv): sealed = nothing writable but its scratch directory (agy's own state sits in a throwaway overlay); an arm
 = its own directory too. Unsealed agy seats run with --dangerously-skip-permissions (headless
 agy cannot prompt) plus deny rules for external posting, which agy still enforces. The JSON
 event stream is written to a transcript file whose mtime is the liveness signal. Tokens and
@@ -188,19 +188,22 @@ def install_git_guard(dest: Path, path_env: str) -> Path:
 _BWRAP_OK = {}
 
 
-def bwrap_usable() -> bool:
-    """True when bubblewrap exists and can build the mount namespace bwrap_argv asks for."""
+def bwrap_usable(overlay: bool = False) -> bool:
+    """True when bubblewrap exists and can build the mount namespace bwrap_argv asks for
+    (overlay=True: also the throwaway overlay a sealed seat's CLI state lives in)."""
     exe = shutil.which("bwrap")
     if not exe:
         return False
-    if exe not in _BWRAP_OK:
+    key = (exe, overlay)
+    if key not in _BWRAP_OK:
+        probe = ["--overlay-src", "/etc", "--tmp-overlay", "/etc"] if overlay else []
         try:
-            r = subprocess.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"],
+            r = subprocess.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", *probe, "true"],
                                capture_output=True, timeout=30)
-            _BWRAP_OK[exe] = r.returncode == 0
+            _BWRAP_OK[key] = r.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            _BWRAP_OK[exe] = False
-    return _BWRAP_OK[exe]
+            _BWRAP_OK[key] = False
+    return _BWRAP_OK[key]
 
 
 # Under $HOME a Claude arm may write only its own state: ~/.claude (sessions, projects, caches) and
@@ -236,14 +239,24 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
     under_tmp = lambda p: str(p) == "/tmp" or str(p).startswith("/tmp/")
     if not sealed and not (under_tmp(cwd) or under_tmp(tmp_dir) or under_tmp(exe)):
         out += ["--tmpfs", "/tmp"]  # a private /tmp (nothing in use lives there)
-    writable = ([] if sealed else [cwd]) + [tmp_dir] + [home / n for n in state_names if (home / n).exists()]
     state_dir = home / state_root
-    # PIPELINE_TRIAL_RW: extra existing paths (os.pathsep-separated) the operator or the test suite
-    # makes writable, e.g. the fake worker's call log. The worker cannot set its own launch environment.
-    writable += [Path(x).resolve() for x in os.environ.get("PIPELINE_TRIAL_RW", "").split(os.pathsep)
-                 if x and Path(x).exists()]
+    state_paths = [home / n for n in state_names if (home / n).exists()]
+    writable = ([] if sealed else [cwd]) + [tmp_dir]
+    if not sealed:
+        writable += state_paths
+        # PIPELINE_TRIAL_RW: extra existing paths (os.pathsep-separated) the operator or the test suite
+        # makes writable, e.g. the fake worker's call log. The worker cannot set its own launch
+        # environment. A sealed seat honours none of them: its scratch directory is all it can write.
+        writable += [Path(x).resolve() for x in os.environ.get("PIPELINE_TRIAL_RW", "").split(os.pathsep)
+                     if x and Path(x).exists()]
     for w in writable:
         out += ["--bind", str(w), str(w)]
+    if sealed:
+        # The CLI needs a writable state directory to start (sign-in token, conversations, logs), but
+        # a sealed seat must not change the operator's shared one: it gets a throwaway overlay (reads
+        # see the real state; every write lands in memory and is gone when the seat exits).
+        for sp in state_paths:
+            out += ["--overlay-src", str(sp), "--tmp-overlay", str(sp)]
     # What configures or extends the CLI stays read-only even inside its own state directory: the
     # user-level agents, skills, commands, hooks, plugins, settings and CLAUDE.md. (Mounted after
     # the writable binds, so they win.) Everything else under $HOME, the global git config
@@ -315,8 +328,35 @@ def is_quota_error(text: str) -> bool:
     return False
 
 
+def _agy_quota_texts(text: str) -> list:
+    """The error text of every agy event that refused the run for a quota."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{") or '"event"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        res = ev.get("result") if ev.get("event") == "result" else None
+        if ev.get("event") == "error":
+            err = ev.get("error") or ev.get("message") or ""
+        elif isinstance(res, dict) and res.get("status") != "SUCCESS":
+            err = res.get("error") or ""
+        else:
+            continue
+        err = err if isinstance(err, str) else json.dumps(err)
+        if _LIMIT_WORDS.search(err):
+            out.append(err)
+    return out
+
+
 def quota_reset(text: str):
-    """When the usage limit resets, as the transcript states it (or None)."""
+    """When the usage limit resets, as the transcript states it (or None). Reads the whole text
+    given, not a tail: diagnostics written after the refusal must not hide the reset time."""
     for line in (text or "").splitlines():
         if '"rate_limit_event"' not in line:
             continue
@@ -326,6 +366,10 @@ def quota_reset(text: str):
             continue
         if info.get("status") == "rejected" and info.get("resetsAt"):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(info["resetsAt"])))
+    for err in _agy_quota_texts(text):  # agy: the reset wording sits in the refusing event's own error
+        m = re.search(r"(?:try again in|resets? (?:in|at|after))\s+[^.\"\\]+", err, re.I)
+        if m:
+            return m.group(0)
     m = re.search(r"(?:try again in|resets? (?:in|at|after))\s+[^.\"\\]+", text or "", re.I)
     return m.group(0) if m else None
 
@@ -498,7 +542,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         # seat does not run.
         what = "Claude trial arm" if cli == "claude" else ("agy sealed seat" if sealed else "agy trial arm")
         keep = "it read-only (scratch directory only)" if agy_sealed else "its writes inside the trial directory"
-        if not bwrap_usable():
+        if not (bwrap_usable(overlay=True) if agy_sealed else bwrap_usable()):
             result = DispatchResult(model=model, transcript=str(transcript), outcome="failed",
                                     error=f"{what} needs a working `bwrap` (bubblewrap) to keep "
                                           f"{keep}; none is usable here")
@@ -554,11 +598,12 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     result.usage = parsed.get("usage")  # New independent usage field
     result.deliverables = parse_deliverables(cwd, result.final_text)
     if result.outcome is None:
-        if parsed["quota"] and result.exit_code != 0:
+        if parsed["quota"] and (result.exit_code != 0 or parsed["agy_failed"]):
+            # (agy can exit 0 with a failed `result` event that names the quota: still the usage limit)
             # The subscription's usage limit refused the run: neither the model's fault
             # nor a machine failure. There is no fallback seat; the phase waits for a retry.
             result.outcome = "quota"
-            reset = quota_reset(parsed["tail"])
+            reset = quota_reset(parsed["raw"] if _agy_quota_texts(parsed["raw"]) else parsed["tail"])
             result.error = f"subscription usage limit; resets {reset or 'unknown'}; tail: {parsed['tail'][-400:]}"
         elif result.exit_code == 0 and not parsed["is_error"]:
             result.outcome = "ok"
@@ -592,7 +637,7 @@ def parse_transcript(path: Path) -> dict:
     transcript. Reads Claude Code stream-json, Codex --json, agy stream-json and legacy DevPass events."""
     tokens = {"input": 0, "output": 0, "reasoning": 0, "total": 0}
     empty = {"tokens": tokens, "cost": 0.0, "session_id": None, "final_text": "", "tail": "", "steps": 0,
-             "quota": False, "usage": None, "is_error": False, "commands": []}
+             "quota": False, "usage": None, "is_error": False, "commands": [], "raw": "", "agy_failed": False}
     try:
         raw = path.read_text(errors="replace")
     except OSError:
@@ -604,6 +649,7 @@ def parse_transcript(path: Path) -> dict:
     is_error = False
     result_text = None
     agy_text = {}  # step_index -> text deltas
+    agy_failed = False
     for line in raw.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -628,10 +674,14 @@ def parse_transcript(path: Path) -> dict:
                 if cmd:
                     commands.append(cmd)
             continue
+        if agy_ev == "error":  # agy
+            agy_failed = True
+            continue
         if agy_ev == "result":  # agy
             res = ev.get("result") or {}
             session_id = session_id or res.get("conversation_id") or None
             is_error = res.get("status") != "SUCCESS" or bool(res.get("finished_reason"))
+            agy_failed = agy_failed or is_error
             if isinstance(res.get("response"), str) and res["response"].strip():
                 result_text = res["response"]
             continue
@@ -685,6 +735,6 @@ def parse_transcript(path: Path) -> dict:
     final_text = result_text if result_text else (texts[-1] if texts else "")
     return {
         "tokens": tokens, "cost": snap["cost"], "session_id": session_id, "final_text": final_text,
-        "tail": raw[-2000:], "steps": snap["steps"], "quota": is_quota_error(raw), "usage": usage,
+        "tail": raw[-2000:], "raw": raw, "agy_failed": agy_failed, "steps": snap["steps"], "quota": is_quota_error(raw), "usage": usage,
         "is_error": is_error, "commands": commands,
     }
