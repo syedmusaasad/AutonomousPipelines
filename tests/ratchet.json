@@ -1,5 +1,5 @@
 {
- "min_tests": 322,
+ "min_tests": 325,
  "required": [
   "adopt_does_not_touch_execution_state",
   "adopt_refusals",
@@ -9,10 +9,12 @@
   "agy_argv_carries_effort_in_the_model_id_and_the_brief_goes_on_stdin",
   "agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable",
   "agy_deny_rules_follow_the_seats_tool_grants",
+  "agy_error_event_is_never_recorded_as_ok_and_a_missing_reset_time_stays_unknown",
   "agy_quota_stop_survives_a_zero_exit_and_trailing_diagnostics",
   "agy_transcript_yields_commands_final_message_and_failure",
   "agy_usage_limit_is_a_deliberate_stop_with_the_reset_time",
   "agy_usage_never_negative_and_cache_is_not_subtracted",
+  "agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_discarded",
   "bench_is_generated_from_journal_with_regeneration_commands",
   "bench_shows_usage_limit_bucket_and_per_model_hits",
   "blocking_after_the_revision_stops_with_review_blocking",
@@ -70,6 +72,7 @@
   "engine_pins_model_without_fallback_for_trial_arms",
   "engine_refuses_to_continue_a_deliberate_stop_until_cleared",
   "engine_resumes_idempotently_from_journal",
+  "engine_review_path_captures_a_sealed_google_reviewers_verdict",
   "engine_runs_a_model_pinned_phase_as_a_trial_arm_with_the_git_protections",
   "engine_runs_phase_and_engine_runs_exit",
   "evidence_gate_refuses_unverified_claims",

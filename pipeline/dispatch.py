@@ -33,6 +33,7 @@ one prompt-cache prefix.
 PIPELINE_WORKER_BIN overrides both binaries (the suite uses a fake);
 PIPELINE_CLAUDE_BIN / PIPELINE_CODEX_BIN / PIPELINE_AGY_BIN override one."""
 
+import fnmatch
 import json
 import os
 import re
@@ -227,9 +228,13 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
     around (Python running an absolute-path git, say); this is the barrier that holds whatever the
     worker executes: the enclosing repository's .git is read-only, so nothing can commit, stage or
     move a ref, and no file outside the writable roots can be written. Reads, network and the process
-    table are untouched. sealed=True (a reviewer or scorer) drops the cwd from the writable roots:
-    only the scratch directory and the CLI's state can be written, and /tmp is left as it is
-    (read-only) so the seat can still read what lives there."""
+    table are untouched. sealed=True (a reviewer or scorer; agy only) drops the cwd from the writable
+    roots: only the scratch directory can be written, the CLI's state directory is a throwaway overlay
+    (its writes are discarded when the seat exits, so the operator's shared state never changes), and
+    /tmp is left as it is (read-only) so the seat can still read what lives there. An unsealed agy
+    trial arm gets the same overlay for its state directory, and the files agy would load as
+    configuration (hooks.json, mcp_config.json, plugins, skills, settings.json) are read-only whether
+    or not they exist (an empty read-only placeholder stands in for a missing one)."""
     home = Path(home or os.path.expanduser("~"))
     cwd, tmp_dir = Path(cwd).resolve(), Path(tmp_dir).resolve()
     state_names, state_root, state_ro = BWRAP_STATE[cli]
@@ -241,9 +246,15 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
         out += ["--tmpfs", "/tmp"]  # a private /tmp (nothing in use lives there)
     state_dir = home / state_root
     state_paths = [home / n for n in state_names if (home / n).exists()]
+    # agy (sealed seat or trial arm): the CLI needs a writable state directory to start (sign-in token,
+    # conversations, logs), but neither may change the operator's shared one, which later production
+    # dispatches load. It gets a throwaway overlay: reads see the real state, every write lands in
+    # memory and is gone when the process exits. (Claude arms keep a writable ~/.claude.)
+    overlay = cli == "agy"
     writable = ([] if sealed else [cwd]) + [tmp_dir]
-    if not sealed:
+    if not overlay:
         writable += state_paths
+    if not sealed:
         # PIPELINE_TRIAL_RW: extra existing paths (os.pathsep-separated) the operator or the test suite
         # makes writable, e.g. the fake worker's call log. The worker cannot set its own launch
         # environment. A sealed seat honours none of them: its scratch directory is all it can write.
@@ -251,20 +262,26 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
                      if x and Path(x).exists()]
     for w in writable:
         out += ["--bind", str(w), str(w)]
-    if sealed:
-        # The CLI needs a writable state directory to start (sign-in token, conversations, logs), but
-        # a sealed seat must not change the operator's shared one: it gets a throwaway overlay (reads
-        # see the real state; every write lands in memory and is gone when the seat exits).
+    if overlay:
         for sp in state_paths:
             out += ["--overlay-src", str(sp), "--tmp-overlay", str(sp)]
     # What configures or extends the CLI stays read-only even inside its own state directory: the
     # user-level agents, skills, commands, hooks, plugins, settings and CLAUDE.md. (Mounted after
     # the writable binds, so they win.) Everything else under $HOME, the global git config
-    # (~/.gitconfig, ~/.config/git) included, is read-only already.
-    for n in state_ro:
-        p = state_dir / n
-        if p.exists() and state_dir in writable:
-            out += ["--ro-bind", str(p), str(p)]
+    # (~/.gitconfig, ~/.config/git) included, is read-only already. A path that does not exist yet
+    # is covered too (agy: hooks.json, mcp_config.json, plugins, skills may all be absent today): an
+    # empty read-only placeholder is bound over it, so the arm cannot create what a later production
+    # dispatch would load.
+    if state_dir in writable or (overlay and state_dir in state_paths):
+        for n in state_ro:
+            p = state_dir / n
+            if p.exists():
+                out += ["--ro-bind", str(p), str(p)]
+            elif overlay:
+                if "." in n:  # a file (hooks.json, mcp_config.json): the empty, unwritable /dev/null
+                    out += ["--ro-bind", "/dev/null", str(p)]
+                else:  # a directory (plugins, skills): an empty read-only tmpfs
+                    out += ["--tmpfs", str(p), "--remount-ro", str(p)]
     return out + ["--"] + list(argv)
 
 
@@ -354,9 +371,11 @@ def _agy_quota_texts(text: str) -> list:
     return out
 
 
-def quota_reset(text: str):
+def quota_reset(text: str, agy: bool = False):
     """When the usage limit resets, as the transcript states it (or None). Reads the whole text
-    given, not a tail: diagnostics written after the refusal must not hide the reset time."""
+    given, not a tail: diagnostics written after the refusal must not hide the reset time. agy=True:
+    the transcript holds the prompt and tool output, so the reset time is read from the refusing event
+    only; with none there, there is no reset time (None), never text found elsewhere."""
     for line in (text or "").splitlines():
         if '"rate_limit_event"' not in line:
             continue
@@ -370,6 +389,8 @@ def quota_reset(text: str):
         m = re.search(r"(?:try again in|resets? (?:in|at|after))\s+[^.\"\\]+", err, re.I)
         if m:
             return m.group(0)
+    if agy:
+        return None
     m = re.search(r"(?:try again in|resets? (?:in|at|after))\s+[^.\"\\]+", text or "", re.I)
     return m.group(0) if m else None
 
@@ -458,7 +479,7 @@ def build_brief(*, task: str, role: str, cwd: Path, exits: list = (), extras: di
 
 class DispatchResult:
     def __init__(self, **kw):
-        self.outcome = kw.get("outcome")  # ok | failed | timeout | killed | outage | quota
+        self.outcome = kw.get("outcome")  # ok | failed | timeout | killed | outage | quota | tool_violation
         self.exit_code = kw.get("exit_code")
         self.wall_s = kw.get("wall_s", 0.0)
         self.tokens = kw.get("tokens", {"input": 0, "output": 0, "reasoning": 0, "total": 0})
@@ -471,6 +492,7 @@ class DispatchResult:
         self.pid = kw.get("pid")
         self.usage = kw.get("usage")  # New: independent usage with provenance
         self.deliverables = kw.get("deliverables")  # paths the worker registered, cwd-relative
+        self.tool_violation = kw.get("tool_violation")  # {"tool", "grant"}: a withheld tool the worker used
 
     def as_row(self) -> dict:
         row = {
@@ -482,6 +504,8 @@ class DispatchResult:
             row["usage"] = self.usage
         if self.deliverables is not None:
             row["deliverables"] = self.deliverables
+        if self.tool_violation:
+            row["tool_violation"] = self.tool_violation
         return row
 
 
@@ -542,7 +566,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         # seat does not run.
         what = "Claude trial arm" if cli == "claude" else ("agy sealed seat" if sealed else "agy trial arm")
         keep = "it read-only (scratch directory only)" if agy_sealed else "its writes inside the trial directory"
-        if not (bwrap_usable(overlay=True) if agy_sealed else bwrap_usable()):
+        if not (bwrap_usable(overlay=True) if cli == "agy" else bwrap_usable()):
             result = DispatchResult(model=model, transcript=str(transcript), outcome="failed",
                                     error=f"{what} needs a working `bwrap` (bubblewrap) to keep "
                                           f"{keep}; none is usable here")
@@ -551,7 +575,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         tmp_dir = out_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         full_env["TMPDIR"] = str(tmp_dir.resolve())
-        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed)
+        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed)  # (agy: state in an overlay)
     if trial:
         # Unqualified git finds no repository from the arm's cwd upward, and the git shim (first on
         # PATH) refuses every write subcommand, explicit repository path or not. Codex arms add a
@@ -564,6 +588,9 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
             full_env["PATH"] = f"{guard_dir.resolve()}{os.pathsep}{full_env.get('PATH', os.defpath)}"
     full_env["PIPELINE_ROLE"] = role
     full_env["PIPELINE_HEADLESS"] = "1"
+    # agy cannot withhold a tool grant the seat lacks (web, subagents, ...): the dispatch watches the
+    # event stream and the first use of one kills the worker (DECISION withheld-web-tools).
+    withheld = roles_mod.agy_withheld_tools(role, reg) if cli == "agy" else {}
     start = now_ts()
     result = DispatchResult(model=model, transcript=str(transcript))
     try:
@@ -574,7 +601,10 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
             if on_start:
                 on_start(proc.pid, transcript)
             try:
-                code = proc.wait(timeout=timeout)
+                if withheld:
+                    code = _wait_watching(proc, transcript, timeout, withheld)
+                else:
+                    code = proc.wait(timeout=timeout)
                 result.exit_code = code
             except subprocess.TimeoutExpired:
                 _kill_group(proc)
@@ -597,14 +627,28 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         result.final_text = last.read_text(errors="replace")
     result.usage = parsed.get("usage")  # New independent usage field
     result.deliverables = parse_deliverables(cwd, result.final_text)
+    violation = agy_tool_violation(parsed.get("agy_tools") or [], withheld) if withheld else None
+    if violation and result.outcome in (None, "timeout"):
+        # A withheld tool was used (the watcher killed the worker, or it finished before the poll saw
+        # it): the dispatch fails and nothing it produced is returned.
+        tool, grant = violation
+        result.tool_violation = {"tool": tool, "grant": grant}
+        result.outcome = "tool_violation"
+        result.final_text, result.deliverables = "", []
+        result.error = (f"tool violation: agy used `{tool}`, which the {role} seat does not have "
+                        f"({grant}: false in the registry); the dispatch failed and its result is discarded")
     if result.outcome is None:
         if parsed["quota"] and (result.exit_code != 0 or parsed["agy_failed"]):
             # (agy can exit 0 with a failed `result` event that names the quota: still the usage limit)
             # The subscription's usage limit refused the run: neither the model's fault
             # nor a machine failure. There is no fallback seat; the phase waits for a retry.
             result.outcome = "quota"
-            reset = quota_reset(parsed["raw"] if _agy_quota_texts(parsed["raw"]) else parsed["tail"])
+            reset = quota_reset(parsed["raw"], agy=True) if cli == "agy" else quota_reset(parsed["tail"])
             result.error = f"subscription usage limit; resets {reset or 'unknown'}; tail: {parsed['tail'][-400:]}"
+        elif result.exit_code == 0 and cli == "agy" and not parsed["agy_result"]:
+            # agy always ends a run with a `result` event; exit 0 without one is not a finished run
+            result.outcome = "failed"
+            result.error = f"agy exited 0 without a result event; tail: {parsed['tail'][-600:]}"
         elif result.exit_code == 0 and not parsed["is_error"]:
             result.outcome = "ok"
         elif result.exit_code is not None and result.exit_code < 0:
@@ -616,6 +660,60 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
             result.error = result.error or f"worker exit code {result.exit_code}; tail: {parsed['tail'][-600:]}"
     (out_dir / "result.json").write_text(json.dumps(result.as_row(), indent=1))
     return result
+
+
+def agy_tool_violation(tools, withheld: dict):
+    """(tool, grant) for the first of `tools` (agy tool names, in order of use) matching a withheld
+    pattern in `withheld` ({fnmatch pattern: grant}), else None."""
+    for tool in tools:
+        for pat, grant in withheld.items():
+            if fnmatch.fnmatchcase(tool, pat):
+                return tool, grant
+    return None
+
+
+def _agy_tool_names(chunk: str) -> list:
+    out = []
+    for line in chunk.splitlines():
+        line = line.strip()
+        if '"step_update"' not in line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        su = ev.get("step_update") if isinstance(ev, dict) else None
+        if isinstance(su, dict) and su.get("step_type") == "tool" and isinstance(su.get("tool_name"), str):
+            out.append(su["tool_name"])
+    return out
+
+
+def _wait_watching(proc, transcript: Path, timeout: float, withheld: dict, poll: float = 0.2):
+    """proc.wait(timeout) that also reads the transcript as it grows: the moment a tool step names a
+    withheld tool the worker's process group is killed. Raises subprocess.TimeoutExpired like wait."""
+    deadline = time.monotonic() + timeout
+    pos, pending = 0, ""
+    while True:
+        try:
+            with open(transcript, "rb") as f:
+                f.seek(pos)
+                data = f.read()
+            pos += len(data)
+            pending += data.decode("utf-8", errors="replace")
+            cut = pending.rfind("\n") + 1  # only whole lines
+            chunk, pending = pending[:cut], pending[cut:]
+            if agy_tool_violation(_agy_tool_names(chunk), withheld):
+                _kill_group(proc)
+                return proc.poll()
+        except OSError:
+            pass
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        try:
+            return proc.wait(timeout=min(poll, left))
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _kill_group(proc):
@@ -637,7 +735,8 @@ def parse_transcript(path: Path) -> dict:
     transcript. Reads Claude Code stream-json, Codex --json, agy stream-json and legacy DevPass events."""
     tokens = {"input": 0, "output": 0, "reasoning": 0, "total": 0}
     empty = {"tokens": tokens, "cost": 0.0, "session_id": None, "final_text": "", "tail": "", "steps": 0,
-             "quota": False, "usage": None, "is_error": False, "commands": [], "raw": "", "agy_failed": False}
+             "quota": False, "usage": None, "is_error": False, "commands": [], "raw": "", "agy_failed": False,
+             "agy_tools": [], "agy_result": False}
     try:
         raw = path.read_text(errors="replace")
     except OSError:
@@ -650,6 +749,8 @@ def parse_transcript(path: Path) -> dict:
     result_text = None
     agy_text = {}  # step_index -> text deltas
     agy_failed = False
+    agy_tools = []  # tool_name of every agy tool step, in order
+    agy_result = False  # an agy `result` event was seen
     for line in raw.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -667,6 +768,8 @@ def parse_transcript(path: Path) -> dict:
         agy_ev = ev.get("event")
         if agy_ev == "step_update":  # agy
             su = ev.get("step_update") or {}
+            if su.get("step_type") == "tool" and isinstance(su.get("tool_name"), str):
+                agy_tools.append(su["tool_name"])
             if su.get("step_type") == "agent_response" and su.get("text_delta"):
                 agy_text.setdefault(su.get("step_index"), []).append(su["text_delta"])
             elif su.get("step_type") == "tool" and su.get("state") == "DONE" and su.get("tool_name") == "run_command":
@@ -674,13 +777,14 @@ def parse_transcript(path: Path) -> dict:
                 if cmd:
                     commands.append(cmd)
             continue
-        if agy_ev == "error":  # agy
-            agy_failed = True
+        if agy_ev == "error":  # agy: a standalone error event fails the dispatch whatever the exit code
+            agy_failed = is_error = True
             continue
         if agy_ev == "result":  # agy
+            agy_result = True
             res = ev.get("result") or {}
             session_id = session_id or res.get("conversation_id") or None
-            is_error = res.get("status") != "SUCCESS" or bool(res.get("finished_reason"))
+            is_error = is_error or res.get("status") != "SUCCESS" or bool(res.get("finished_reason"))
             agy_failed = agy_failed or is_error
             if isinstance(res.get("response"), str) and res["response"].strip():
                 result_text = res["response"]
@@ -735,6 +839,6 @@ def parse_transcript(path: Path) -> dict:
     final_text = result_text if result_text else (texts[-1] if texts else "")
     return {
         "tokens": tokens, "cost": snap["cost"], "session_id": session_id, "final_text": final_text,
-        "tail": raw[-2000:], "raw": raw, "agy_failed": agy_failed, "steps": snap["steps"], "quota": is_quota_error(raw), "usage": usage,
+        "tail": raw[-2000:], "raw": raw, "agy_failed": agy_failed, "agy_tools": agy_tools, "agy_result": agy_result, "steps": snap["steps"], "quota": is_quota_error(raw), "usage": usage,
         "is_error": is_error, "commands": commands,
     }

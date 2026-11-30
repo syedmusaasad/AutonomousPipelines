@@ -108,20 +108,45 @@ Checked against the installed binary (`agy --help`, `agy models`):
   that flag (verified: a denied `gh pr comment` is refused and the next command runs).
   A seat whose registry grant has `edit: false` also gets the deny rule `write_file(/)`, which
   agy applies to all its file-writing tools (verified: write_to_file and the edit tools are
-  refused). Limit: agy has no switch for its web tools (`search_web`, `read_url_content`);
-  deny rules do not reach them (tried: `search_web`, `read_url_content`, `read_url(*)`, and the
-  `hooks` and tool-list settings keys, which `--settings` rejects). `webfetch: false` is
-  therefore not enforceable on an agy seat; the role prompt is all that says so.
+  refused).
+- What agy cannot withhold is detected, not prevented. agy has no switch for its other tools:
+  `--settings` takes only `permissions` (`hooks`, `tools`, `allowedTools`, `disabledTools`,
+  `excludeTools`, `mcpServers` are refused as unknown settings); deny rules do not reach
+  `search_web` or `read_url_content` (tried `search_web`, `read_url_content`, `search_web(*)`,
+  `read_url(*)`: the search ran); a user-level `hooks.json` with a `PreToolUse` deny, bound into a
+  throwaway state overlay, was never loaded in print mode (the hook did not run, the search ran);
+  `agy agents` only lists agents. So for a seat whose registry entry lacks a grant agy cannot
+  withhold (`webfetch: false`: `search_web`, `read_url_content`, the `browser_*` family and
+  `open_browser_url`, `read_browser_page`, `execute_browser_javascript`, `list_browser_pages`,
+  `click_browser_pixel`; `task: false`: `invoke_subagent`, `define_subagent`, `manage_subagents`;
+  also `read`, `glob`, `grep`, `list` and `bash` should a seat ever lack them) the dispatch
+  watches the event stream (`roles.AGY_TOOLS`, `roles.agy_withheld_tools`). The first tool step
+  that names a withheld tool kills the worker's process group and fails the dispatch with the
+  outcome `tool_violation`: the final message and deliverables are discarded, the error and the
+  journal's `dispatch.end` row (and `result.json`) name the tool and the grant
+  (`tool_violation: {tool, grant}`). This holds for sealed seats, unsealed seats and trial arms alike
+  (a google arm for a Claude seat with `webfetch: false` fails on its first web search). Limits of
+  detection (DECISION withheld-web-tools): the tool has already been called when it is seen, so a
+  request may have gone out (its result is never returned or used); a tool agy exposes under a name
+  not in the list is not seen (MCP tools via `call_mcp_tool`: no MCP server is configured for
+  these runs). `edit` is the one grant agy prevents (the deny rule above): a refused edit is not a
+  violation.
 - agy has no read-only mode the pipeline can rely on: its `--sandbox` is a terminal sandbox
   (shell commands only, not its file tools) and `--mode` (accept-edits, auto, plan) is a
   permission mode, not a filesystem barrier; neither was tested as a barrier. A sealed seat (a reviewer or scorer) and every trial arm therefore
   run inside the bubblewrap mount namespace used for Claude trial arms: the whole filesystem
   is read-only except the seat's scratch directory (its `TMPDIR`, `<out>/tmp`) and agy's own
-  state, `~/.gemini/antigravity-cli` (with its `builtin`, `plugins`, `skills`, `settings.json`,
-  `hooks.json` and `mcp_config.json` read-only) for an unsealed trial arm. A sealed seat gets
-  nothing else writable: agy needs a writable state directory to start, so the operator's real
-  one is mounted as a throwaway overlay (reads see the real sign-in; writes are discarded when
-  the seat exits), and `PIPELINE_TRIAL_RW` extras are not honoured. A sealed seat's working
+  state, `~/.gemini/antigravity-cli`. agy needs a writable state directory to start, so for a
+  sealed seat AND a trial arm the operator's real one is mounted as a throwaway overlay (reads
+  see the real sign-in; writes are discarded when the process exits), so neither can change what
+  later production dispatches load. What configures or extends agy (`builtin`, `settings.json`,
+  `hooks.json`, `mcp_config.json`, `plugins`, `skills`) is read-only inside the overlay whether
+  or not it exists today (a missing one is covered by an empty read-only placeholder). A sealed
+  seat gets nothing else writable, and `PIPELINE_TRIAL_RW` extras are not honoured for it.
+  Sign-in: agy keeps an OAuth token with a refresh token in `antigravity-oauth-token`; the
+  refresh token did not rotate across a refresh (checked), so the access-token refresh a sealed
+  run makes inside the overlay is thrown away and the next run simply refreshes again; it cannot
+  sign the operator out. A sealed seat's working
   directory is read-only, so it can neither write the repository nor commit (`Read-only file system`);
   a trial arm's is writable and sits below the repository, with the git shim and
   `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
@@ -132,7 +157,10 @@ Checked against the installed binary (`agy --help`, `agy models`):
   this model.`, `RESOURCE_EXHAUSTED`) is a usage limit: a deliberate stop, no fallback model.
   A reset time is reported when the text gives one (`resets in ...`, `reset after ...`), read from
   the refusing event's own error. The stop holds whatever the exit code (agy can exit 0 with a
-  failed `result`) and however much diagnostic output follows.
+  failed `result`) and however much diagnostic output follows. A refusal that gives no reset time
+  reports none (`resets unknown`); nothing outside the refusing event is read for one.
+- Outcome: a failed `result`, or any `error` event, makes the dispatch an error whatever the exit
+  code; exit 0 with no `result` event at all is a failure too.
 
 ## Interactive seat
 

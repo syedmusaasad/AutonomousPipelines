@@ -4699,18 +4699,47 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
         finally:
             dsp.bwrap_usable = orig
         assert res.outcome == "failed" and "bwrap" in res.error and len(E.fake_calls()) == n_calls
-        # the verdict is the final message; the engine saves it as the record, as for Codex
-        res = dsp.run_dispatch(brief="FAKE: verdict BLOCKING\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o4",
-                               timeout=30, reg=reg)
-        record = E.tmp / "review.md"
-        record.write_text(res.final_text.strip() + "\n")
-        assert engine.read_verdict(record) == "BLOCKING" and "fake by pl-reviewer-b" in record.read_text()
+        # (the verdict capture is tested through the engine's own review path: see
+        # engine_review_path_captures_a_sealed_google_reviewers_verdict)
         # sealed Claude and Codex seats are not wrapped: their own sandbox and denies are unchanged
         for model in ("claude-opus-5-5", "gpt-6.2-sol"):
             dsp.run_dispatch(brief="FAKE: say hi\n", role="reviewer-a", cwd=repo, out_dir=E.tmp / ("o-" + model),
                              timeout=30, model=model, effort="high", reg=roles_mod.load())
             assert "--ro-bind" not in E.fake_calls()[-1]["argv"]
 
+
+@test
+def engine_review_path_captures_a_sealed_google_reviewers_verdict():
+    """The engine's own review path (Engine._run_review) with a sealed agy reviewer on the fake worker: the
+    reviewer cannot write its record (its only writable path is its scratch directory), so the engine must
+    take the verdict from the final message, write review.md itself and read the verdict back."""
+    reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        before = _repo_state(repo)
+        p = E.plan(f"WORKDIR: {repo}\n\n## Phase 1: a (implementer)\nREVIEW: cross\nEXIT: true\n"
+                   "FAKE: verdict-by-agent a=PASS b=CONCERNS\n")
+        pl = planmod.parse_text(p.read_text(), p)
+        rid = "rv-google"
+        (E.estate / "runs" / rid).mkdir(parents=True)
+        eng = engine.Engine(rid, p)
+        eng.reg = reg
+        ph = pl.by_number(1)
+        eng._run_review(pl, ph)
+        rdir = eng._phase_dir(ph) / "review"
+        record = rdir / "reviewer-b" / "review.md"
+        # the engine wrote the record, from the reviewer's final message
+        calls = [c for c in E.fake_calls() if c["agent"] == "pl-reviewer-b"]
+        assert len(calls) == 1 and calls[0]["cli"] == "agy" and calls[0]["variant"] == "medium", calls
+        text = record.read_text()
+        assert text.startswith("VERDICT: CONCERNS") and "fake by pl-reviewer-b" in text, text
+        final = dsp.parse_transcript(rdir / "reviewer-b" / "dispatch" / "try-0" / "transcript.jsonl")["final_text"]
+        assert text == final.strip() + "\n"  # the record is exactly the final message
+        assert engine.read_verdict(record) == "CONCERNS"
+        rows = [r for r in jmod.Journal(rid).rows() if r.get("event") == "review.verdict"]
+        assert {r["reviewer"]: r["verdict"] for r in rows} == {"reviewer-a": "PASS", "reviewer-b": "CONCERNS"}, rows
+        assert any(r["event"] == "review.sealed" and str(record) in r["seals"] for r in jmod.Journal(rid).rows())
+        assert _repo_state(repo) == before
 
 @test
 def agy_deny_rules_follow_the_seats_tool_grants():
@@ -4722,6 +4751,109 @@ def agy_deny_rules_follow_the_seats_tool_grants():
         assert ("write_file(/)" in deny) == (not x["tools"].get("edit")), (role, deny)  # as Claude denies Edit/Write
     assert "write_file(/)" in roles_mod.agy_settings("reviewer-b", reg)["permissions"]["deny"]
     assert "write_file(/)" not in roles_mod.agy_settings("researcher", reg)["permissions"]["deny"]
+
+
+@test
+def agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_discarded():
+    """DECISION withheld-web-tools: agy cannot withhold its web (or subagent) tools, so a seat whose registry
+    entry lacks the grant is watched: the first use kills the worker and fails the dispatch."""
+    reg = roles_mod.load()
+    w = roles_mod.agy_withheld_tools("implementer", reg)  # webfetch: false, task: false
+    assert w["search_web"] == "webfetch" and w["read_url_content"] == "webfetch" and w["browser_*"] == "webfetch"
+    assert w["invoke_subagent"] == "task" and "write_to_file" not in w  # edit is prevented, not detected
+    assert "search_web" not in roles_mod.agy_withheld_tools("researcher", reg)  # webfetch: true
+    assert dsp.agy_tool_violation(["run_command", "browser_get_dom"], w) == ("browser_get_dom", "webfetch")
+    assert dsp.agy_tool_violation(["run_command", "view_file", "write_to_file"], w) is None
+    with Estate() as E:
+        # a no-web seat that searches the web: killed at once (not after its sleep), failed, result discarded
+        t0 = time.time()
+        res = dsp.run_dispatch(brief="FAKE: touch made.txt\nFAKE: tool search_web\nFAKE: sleep 60\nFAKE: say leaked answer\n",
+                               role="implementer", cwd=E.work, out_dir=E.tmp / "v1", timeout=120,
+                               model="gemini-4-neon", effort="medium", reg=reg)
+        assert time.time() - t0 < 30, "the worker was not killed on first use"
+        assert res.outcome == "tool_violation" and res.tool_violation == {"tool": "search_web", "grant": "webfetch"}, res.as_row()
+        assert "search_web" in res.error and "discarded" in res.error
+        assert res.final_text == "" and res.deliverables == [] and "leaked" not in json.dumps(res.as_row())
+        assert json.loads((E.tmp / "v1" / "result.json").read_text())["tool_violation"]["tool"] == "search_web"
+        # it also fails a worker that finished before the watcher saw the step
+        res = dsp.run_dispatch(brief="FAKE: tool read_url_content\nFAKE: say fine\n", role="implementer", cwd=E.work,
+                               out_dir=E.tmp / "v2", timeout=60, model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "tool_violation" and res.tool_violation["tool"] == "read_url_content" and res.final_text == ""
+        # a subagent for a seat without the task grant
+        res = dsp.run_dispatch(brief="FAKE: tool invoke_subagent\n", role="implementer", cwd=E.work,
+                               out_dir=E.tmp / "v3", timeout=60, model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "tool_violation" and res.tool_violation["grant"] == "task"
+        # a web-enabled seat (researcher) is unaffected, as is a no-web seat that does not use a web tool
+        res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: tool read_url_content\nFAKE: say found it\n",
+                               role="researcher", cwd=E.work, out_dir=E.tmp / "v4", timeout=60,
+                               model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "ok" and res.final_text == "found it" and not res.tool_violation, res.as_row()
+        res = dsp.run_dispatch(brief="FAKE: ran ls\nFAKE: tool view_file\nFAKE: say fine\n", role="implementer", cwd=E.work,
+                               out_dir=E.tmp / "v5", timeout=60, model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "ok" and res.final_text == "fine"
+        # the Claude and Codex paths watch nothing (the fake ignores the directive there)
+        res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: say fine\n", role="implementer", cwd=E.work,
+                               out_dir=E.tmp / "v6", timeout=60, reg=reg)
+        assert res.outcome == "ok" and res.tool_violation is None
+        # a sealed google reviewer (webfetch: false) that searches the web fails, whatever it concludes
+        sreg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+        repo, arm, g = _repo_with_arm_dir(E)
+        res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: verdict PASS\n", role="reviewer-b", cwd=repo,
+                               out_dir=E.tmp / "v7", timeout=60, reg=sreg)
+        assert res.outcome == "tool_violation" and res.final_text == "", res.as_row()
+        # a google trial arm for a no-web seat (the Claude implementer) is covered the same way
+        res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: write trial/o.md <<x>>\n", role="implementer", cwd=arm,
+                               out_dir=E.tmp / "v8", timeout=60, model="gemini-4-neon", effort="medium", reg=reg, trial=True)
+        assert res.outcome == "tool_violation" and res.tool_violation["tool"] == "search_web", res.as_row()
+        # the engine fails the phase (a violation is a failed dispatch, journaled with the tool)
+        rid, p, r, st = run_plan(E, """## Phase 1: a (implementer)
+MODEL: gemini-4-neon
+EFFORT: medium
+ATTEMPTS: 1
+EXIT: test -f a
+FAKE: touch a
+FAKE: tool search_web
+""")
+        assert "phase.fail" in [x["event"] for x in jmod.Journal(rid).rows()], r.stderr
+        ends = [x for x in jmod.Journal(rid).rows() if x["event"] == "dispatch.end"]
+        assert ends[-1]["outcome"] == "tool_violation" and ends[-1]["tool_violation"]["tool"] == "search_web", ends
+
+
+@test
+def agy_error_event_is_never_recorded_as_ok_and_a_missing_reset_time_stays_unknown():
+    with Estate() as E:
+        reg = roles_mod.load()
+        # a standalone error event followed by a clean exit 0 and a SUCCESS result is still an error
+        res = dsp.run_dispatch(brief="FAKE: agy-error upstream exploded\nFAKE: say done\n", role="fast-worker", cwd=E.work,
+                               out_dir=E.tmp / "e1", timeout=30, model="gemini-4-hydrogen", effort="low", reg=reg)
+        assert res.exit_code == 0 and res.outcome == "failed", res.as_row()
+        t = E.tmp / "t.jsonl"
+        t.write_text(json.dumps({"event": "error", "error": "boom"}) + "\n")
+        assert dsp.parse_transcript(t)["is_error"] and dsp.parse_transcript(t)["agy_failed"]
+        # a quota refusal that gives no reset time reports none, even when the prompt (in the transcript) has
+        # reset-like text; the reset is read from the refusing event only
+        lure = json.dumps({"event": "step_update", "step_update": {"step_type": "user_input", "step_index": 0,
+                           "text_delta": "the docs say the limit resets at midnight; try again in 5 minutes"}})
+        refusal = json.dumps({"event": "result", "result": {"status": "ERROR", "finished_reason": "error",
+                              "error": "RESOURCE_EXHAUSTED: You have exhausted your quota on this model."}})
+        assert dsp.quota_reset(lure + "\n" + refusal, agy=True) is None
+        assert dsp.quota_reset(lure + "\n" + refusal.replace("model.", "model. Your quota resets in 2 hours."), agy=True) \
+            == "resets in 2 hours"
+        # exit 0 without any result event (the CLI died quietly) is not a finished run
+        silent = E.tmp / "silent-agy"
+        silent.write_text("#!/bin/sh\ncat >/dev/null\necho '{\"event\":\"init\"}'\nexit 0\n")
+        silent.chmod(0o755)
+        saved = os.environ["PIPELINE_WORKER_BIN"]
+        os.environ["PIPELINE_WORKER_BIN"] = str(silent)
+        try:
+            res = dsp.run_dispatch(brief="x", role="fast-worker", cwd=E.work, out_dir=E.tmp / "e0", timeout=30,
+                                   model="gemini-4-hydrogen", effort="low", reg=reg)
+        finally:
+            os.environ["PIPELINE_WORKER_BIN"] = saved
+        assert res.exit_code == 0 and res.outcome == "failed" and "without a result" in res.error, res.as_row()
+        res = dsp.run_dispatch(brief="the prompt says the limit resets at midnight\nFAKE: quota-noreset\n", role="fast-worker",
+                               cwd=E.work, out_dir=E.tmp / "e2", timeout=30, model="gemini-4-hydrogen", effort="low", reg=reg)
+        assert res.outcome == "quota" and "resets unknown" in res.error and "midnight" not in res.error.split("tail:")[0], res.error
 
 
 @test
@@ -4814,7 +4946,7 @@ def trial_google_arm_for_a_claude_seat_and_claude_arm_for_a_google_seat():
                                    model="gemini-4-neon", effort="medium", reg=reg, trial=True)
             assert res.outcome == "failed" and "repository" in res.error
             orig = dsp.bwrap_usable
-            dsp.bwrap_usable = lambda: False
+            dsp.bwrap_usable = lambda *a, **k: False
             try:
                 res = dsp.run_dispatch(brief="FAKE: touch trial/x\n", role="implementer", cwd=arm, out_dir=E.tmp / "o3",
                                        timeout=30, model="gemini-4-neon", effort="medium", reg=reg, trial=True)
@@ -4851,26 +4983,25 @@ def agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable():
         cwd.mkdir(); tmp.mkdir()
         probe = ("import sys, pathlib\nfor n in sys.argv[1:]:\n    try:\n        pathlib.Path(n).write_text('x'); print(n, 'W')\n"
                  "    except OSError:\n        print(n, 'R')\n")
-        names = [state / "conversation.db", state / "builtin" / "x", state / "settings.json",
+        names = [state / "conversation.db", state / "builtin" / "x", state / "settings.json", state / "hooks.json",
+                 state / "mcp_config.json", state / "plugins" / "p", state / "skills" / "s",
                  home / ".gemini" / "settings.json", home / ".gemini" / "gemini-credentials.json", home / "stray", cwd / "f", tmp / "f"]
-        for sealed, expect in ((True, {"conversation.db": "W", "x": "W", "settings.json": "W", "gemini-credentials.json": "R",
-                                       "stray": "R", "f": "R"}),  # state: writes into the throwaway overlay
-                               (False, {"conversation.db": "W", "x": "R", "settings.json": "R", "gemini-credentials.json": "R",
-                                        "stray": "R", "f": "W"})):
+        # The state directory is a throwaway overlay for a sealed seat AND a trial arm: the CLI can write what it
+        # needs to start (conversation.db), none of it survives, and what configures or extends it (builtin,
+        # settings.json, hooks.json, mcp_config.json, plugins, skills) is read-only whether or not it exists yet.
+        for sealed in (True, False):
             argv = dsp.bwrap_argv([sys.executable, "-c", probe, *map(str, names)], cwd=cwd, tmp_dir=tmp, home=str(home),
                                   cli="agy", sealed=sealed)
             r = subprocess.run(argv, capture_output=True, text=True)
-            # a sealed seat's state is a throwaway overlay: the write "works" for the CLI, and is gone afterwards
-            assert (state / "conversation.db").exists() == (not sealed), (sealed, r.stderr)
-            (state / "conversation.db").unlink(missing_ok=True)
+            assert not (state / "conversation.db").exists(), (sealed, r.stderr)  # discarded with the overlay
+            for n in ("hooks.json", "mcp_config.json", "plugins", "skills"):
+                assert not (state / n).exists(), (sealed, n)  # nothing was planted in the shared state
             assert not (state / "builtin" / "x").exists() and (state / "settings.json").read_text() == "{}", sealed
             got = dict(l.rsplit(" ", 1) for l in r.stdout.splitlines())
             for n in names:
-                want = expect[n.name]
-                if n == home / ".gemini" / "settings.json":
-                    want = "R"  # the CLI's configuration outside its state directory is never writable
-                if n.parent == tmp:
-                    want = "W"  # the scratch directory is always writable
+                want = "R"
+                if n == state / "conversation.db" or n.parent == tmp:
+                    want = "W"  # the CLI's own state (overlay) and the scratch directory
                 elif n.parent == cwd:
                     want = "R" if sealed else "W"
                 assert got[str(n)] == want, (sealed, n, got, r.stderr)

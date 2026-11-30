@@ -322,15 +322,38 @@ def _prefix_tokens(pattern: str) -> list:
     return pattern.rstrip("*").split()
 
 
+# registry tool grant -> the agy tools that exercise it (fnmatch patterns over the `tool_name` of agy's
+# stream-json `step_update` tool steps; the names come from the `init` event's tool list).
+AGY_TOOLS = {
+    "webfetch": ("search_web", "read_url_content", "browser_*", "open_browser_url", "read_browser_page",
+                 "execute_browser_javascript", "capture_browser_*", "list_browser_pages", "click_browser_pixel"),
+    "task": ("invoke_subagent", "define_subagent", "manage_subagents"),
+    "read": ("view_file",), "glob": ("find_by_name",), "grep": ("grep_search",), "list": ("list_dir",),
+    "bash": ("run_command", "send_command_input"),
+}
+# Grants agy CAN withhold: `edit` through the deny rule `write_file(/)` (verified against the real binary:
+# the edit tools are refused, never run). Every other grant a seat lacks is enforced by detection only.
+AGY_PREVENTED = ("edit",)
+
+
+def agy_withheld_tools(role: str, reg: dict) -> dict:
+    """{tool-name pattern: grant} for the grants this seat lacks that agy cannot withhold (see
+    AGY_PREVENTED). The dispatch watches agy's event stream for them: the first use kills the worker
+    and fails the dispatch (DECISION withheld-web-tools)."""
+    s = seat(role, reg)
+    return {pat: grant for grant, pats in AGY_TOOLS.items() if not s["tools"].get(grant) for pat in pats}
+
+
 def agy_settings(role: str, reg: dict) -> dict:
     """agy session settings: workers run with --dangerously-skip-permissions (agy's headless
     mode cannot prompt), so what a seat may not do is refused by explicit deny rules, which agy
     still applies under that flag (verified against the real binary): external-channel posting
     for every seat, and agy's file-writing tools (`write_file(/)` covers write_to_file, the edit
     tools and sed_file) for a seat whose registry grant has edit=false, as the Claude seats deny
-    Edit/Write/NotebookEdit. agy has no switch for its web tools (`search_web`, `read_url_content`):
-    deny rules do not reach them, so webfetch=false cannot be enforced on an agy seat; the role
-    prompt is all that says so (see docs/WORKER-COMPATIBILITY.md)."""
+    Edit/Write/NotebookEdit. agy has no switch for its other tools (`search_web`, `read_url_content`,
+    the browser and subagent tools): `--settings` takes only permissions, deny rules do not reach
+    them, and a user-level hooks.json is not loaded in print mode. Those grants are enforced by
+    detection instead (agy_withheld_tools; see docs/WORKER-COMPATIBILITY.md)."""
     s = seat(role, reg)
     deny = [f"command({' '.join(_prefix_tokens(p))})" for p in EXTERNAL_CHANNEL_PATTERNS]
     if not s["tools"].get("edit"):

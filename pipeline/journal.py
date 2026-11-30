@@ -32,7 +32,7 @@ from pathlib import Path
 from . import paths
 from .util import append_jsonl, now_iso, now_ts, read_jsonl
 
-TERMINAL_DISPATCH = {"ok", "failed", "timeout", "killed", "stalled", "outage", "quota"}
+TERMINAL_DISPATCH = {"ok", "failed", "timeout", "killed", "stalled", "outage", "quota", "tool_violation"}
 
 
 class Journal:
