@@ -372,7 +372,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
     for name, r in reg["roles"].items():
         assert "fallback" not in r and "quota_fallback" not in r, name
         assert not r.get("external_post")
-        assert roles_mod.cli_of(r["model"], reg) in ("claude", "codex"), name
+        assert roles_mod.cli_of(r["model"], reg) in ("claude", "codex", "agy"), name
     assert roles_mod.REVIEWERS == ("reviewer-a", "reviewer-b") and "reviewer" not in reg["roles"]
     for name in roles_mod.REVIEWERS:
         rv = reg["roles"][name]
@@ -395,7 +395,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
         (lambda b: b["roles"]["implementer"].__setitem__("model", "grok-4-7"), "model with no CLI accepted"),
         (lambda b: b["roles"]["fast-worker"].__setitem__("effort", "ultra"), "bad effort accepted"),
         (lambda b: b["roles"]["interactive"].__setitem__("model", "gpt-6.1-sol"), "codex interactive accepted"),
-        (lambda b: b["roles"]["researcher"].__setitem__("model", "gemini-4-hydrogen"), "model with no CLI (gemini) accepted"),
+        (lambda b: b["roles"]["researcher"].__setitem__("model", "llama-5-70b"), "model with no CLI (llama) accepted"),
         (lambda b: b["roles"].pop("reviewer-a"), "missing reviewer-a accepted"),
         (lambda b: b["roles"].pop("reviewer-b"), "missing reviewer-b accepted"),
     ):
@@ -420,7 +420,7 @@ def registry_seats_match_operator_choice():
     }
     got = {k: (v["model"], v["effort"]) for k, v in reg["roles"].items()}
     assert got == want, got
-    assert reg["clis"] == {"anthropic": "claude", "openai": "codex"}
+    assert reg["clis"] == {"anthropic": "claude", "openai": "codex", "google": "agy"}
     assert "models" not in reg and "provider" not in reg
 
 @test
@@ -4472,3 +4472,367 @@ def irreconcilable_usage_is_clamped_and_marked_incomplete():
         s = acc.snapshot()
         assert s["input"] == 0 and s["provider_total"] == 0 and s["cache_read"] == 0, (bad, s)
         assert s["telemetry_complete"] is False, (bad, s)
+
+
+# ---------------------------------------------------------------- Antigravity (agy): the google family
+
+def _reg_with(**seats):
+    """The registry with seats moved, in memory only: {role: (model, effort)}."""
+    import copy
+    reg = copy.deepcopy(roles_mod.load())
+    for role, (model, effort) in seats.items():
+        reg["roles"][role]["model"], reg["roles"][role]["effort"] = model, effort
+    return reg
+
+
+@test
+def google_family_maps_to_agy_and_effort_levels_are_validated_per_family():
+    reg = roles_mod.load()
+    assert reg["clis"]["google"] == "agy" and roles_mod.CLIS == ("claude", "codex", "agy")
+    for m in ("gemini-4-neon", "gemini-4-hydrogen"):
+        assert roles_mod.family_of(m, reg) == "google" and roles_mod.cli_of(m, reg) == "agy", m
+    assert roles_mod.EFFORTS["agy"] == ("low", "medium", "high", "xhigh")
+    # the other families are untouched
+    assert roles_mod.cli_of("claude-opus-5-5", reg) == "claude" and roles_mod.cli_of("gpt-6.2-sol", reg) == "codex"
+    assert roles_mod.EFFORTS["codex"] == ("minimal", "low", "medium", "high", "xhigh")
+    # seats may sit on agy at its levels (in memory: no seat changes in the registry)
+    roles_mod.validate(_reg_with(researcher=("gemini-4-neon", "medium"), **{"fast-worker": ("gemini-4-hydrogen", "low"),
+                                                                           "reviewer-b": ("gemini-4-neon", "medium")}))
+    for bad in ("max", "minimal", "ultra"):
+        try:
+            roles_mod.validate(_reg_with(researcher=("gemini-4-neon", bad)))
+        except roles_mod.RegistryError as e:
+            assert "agy effort" in str(e), e
+        else:
+            raise AssertionError(f"agy accepted effort {bad}")
+    # the interactive seat stays on Claude Code; two reviewers cannot share the google family
+    for reg_bad in (_reg_with(interactive=("gemini-4-neon", "medium")),
+                    _reg_with(**{"reviewer-a": ("gemini-4-neon", "high"), "reviewer-b": ("gemini-4-hydrogen", "low")})):
+        try:
+            roles_mod.validate(reg_bad)
+        except roles_mod.RegistryError:
+            pass
+        else:
+            raise AssertionError("bad google registry accepted")
+    # plan-check refuses a level agy lacks, and takes the ones it has
+    from pipeline import workflows as wf
+    with Estate() as E:
+        p = E.work / "p.md"
+        p.write_text("## Phase 1: a (implementer)\nMODEL: gemini-4-neon\nEFFORT: xhigh\nEXIT: true\n")
+        assert wf.check_plan(p) == [], wf.check_plan(p)
+        saved = roles_mod.EFFORTS
+        roles_mod.EFFORTS = {**saved, "agy": tuple(e for e in saved["agy"] if e != "xhigh")}
+        try:
+            fails = wf.check_plan(p)
+            assert len(fails) == 1 and "not accepted by agy" in fails[0], fails
+        finally:
+            roles_mod.EFFORTS = saved
+
+
+@test
+def agy_argv_carries_effort_in_the_model_id_and_the_brief_goes_on_stdin():
+    reg = roles_mod.load()
+    settings = roles_mod.agy_settings("researcher", reg)
+    argv = dsp.build_argv(binary="agy", cli="agy", agent="pl-researcher", model="gemini-4-neon", effort="medium",
+                          settings=settings)
+    assert argv[0] == "agy" and argv[argv.index("--model") + 1] == "gemini-4-neon-medium"
+    assert "--effort" not in argv  # agy refuses --effort next to an id that already carries one
+    assert argv[argv.index("--input-format") + 1] == "stream-json" and argv[argv.index("--output-format") + 1] == "stream-json"
+    assert argv[-2:] == ["-p", ""] and "--dangerously-skip-permissions" in argv and "--disable-slash-commands" in argv
+    deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
+    assert "command(gh pr comment)" in deny and "command(curl -X POST)" in deny and len(deny) == len(roles_mod.EXTERNAL_CHANNEL_PATTERNS)
+    for eff in ("low", "high", "xhigh"):
+        a = dsp.build_argv(binary="agy", cli="agy", agent="x", model="gemini-4-hydrogen", effort=eff)
+        assert a[a.index("--model") + 1] == f"gemini-4-hydrogen-{eff}"
+    msg = json.loads(dsp.agy_stdin("hello\nworld").rstrip("\n"))
+    assert msg == {"event": "user", "message": {"content": "hello\nworld"}} and dsp.agy_stdin("x").count("\n") == 1
+    assert dsp.worker_stdin("agy", "researcher", "BRIEF").endswith("---\n\nBRIEF") \
+        and "Headless worker contract" in dsp.worker_stdin("agy", "researcher", "BRIEF")
+    with Estate() as E:
+        out = E.tmp / "researcher"
+        res = dsp.run_dispatch(brief="FAKE: ran grep -r x .\nFAKE: touch notes.md\n", role="researcher", cwd=E.work,
+                               out_dir=out, timeout=30, model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "ok" and res.model == "gemini-4-neon", res.as_row()
+        assert res.tokens == {"input": 1000, "output": 200, "reasoning": 34, "total": 1234}, res.tokens
+        assert res.session_id == "ses_fake" and (E.work / "notes.md").exists()
+        assert engine.ran_commands(out / "transcript.jsonl") == ["grep -r x ."]
+        call = E.fake_calls()[-1]
+        assert call["cli"] == "agy" and call["agent"] == "pl-researcher" and call["variant"] == "medium"
+        assert call["model"] == "gemini-4-neon" and "--dangerously-skip-permissions" in call["argv"]
+        assert "bwrap" not in call["argv"] and "Headless worker contract" in call["brief"]
+        assert json.loads((out / "stdin.ndjson").read_text())["message"]["content"] == (out / "stdin.md").read_text()
+        # an unsealed seat is not confined: it can write where its role's tools say
+        assert "NEVER commit" not in call["brief"]
+        # a finished run's final message is the response; a failing run is not ok
+        res = dsp.run_dispatch(brief="FAKE: exit 3\n", role="fast-worker", cwd=E.work, out_dir=E.tmp / "bad", timeout=30,
+                               model="gemini-4-hydrogen", effort="low", reg=reg)
+        assert res.outcome == "failed" and res.exit_code == 3, res.as_row()
+        # the real agy refuses a model id without an effort suffix and --effort next to one: so does the fake
+        r = subprocess.run([str(FAKE), "--input-format", "stream-json", "--output-format", "stream-json", "--model",
+                            "gemini-4-neon", "-p", ""], input=dsp.agy_stdin("x"), capture_output=True, text=True)
+        assert r.returncode == 1 and "not recognized" in r.stderr
+
+
+@test
+def agy_usage_never_negative_and_cache_is_not_subtracted():
+    from pipeline.usage import UsageAccumulator
+    ev = json.dumps({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": "OK\n",
+        "usage": {"input_tokens": 9916, "output_tokens": 17, "thinking_tokens": 15, "cache_read_tokens": 20000,
+                  "total_tokens": 9933}}})
+    acc = UsageAccumulator()
+    acc.feed_line(ev)
+    acc.feed_line(ev)  # the same conversation's result counts once
+    s = acc.snapshot()
+    assert (s["input"], s["output"], s["reasoning"]) == (9916, 2, 15), s
+    assert s["cache_read"] == 20000 and s["provider_total"] == 9933 and s["cost"] == 0, s
+    with Estate() as E:
+        t = E.tmp / "agy.jsonl"
+        t.write_text(ev + "\n")
+        p = dsp.parse_transcript(t)
+        assert p["tokens"] == {"input": 9916, "output": 2, "reasoning": 15, "total": 9933}, p["tokens"]
+        assert p["final_text"] == "OK\n" and p["session_id"] == "c1" and not p["is_error"] and not p["quota"]
+        assert all(v >= 0 for v in p["tokens"].values())
+    # reasoning above the reported output cannot push a figure negative
+    acc = UsageAccumulator()
+    acc.feed_line(json.dumps({"event": "result", "result": {"conversation_id": "c2", "status": "SUCCESS",
+        "usage": {"input_tokens": 5, "output_tokens": 3, "thinking_tokens": 9, "cache_read_tokens": 0, "total_tokens": 8}}}))
+    s = acc.snapshot()
+    assert s["output"] == 0 and s["telemetry_complete"] is False, s
+
+
+@test
+def agy_transcript_yields_commands_final_message_and_failure():
+    steps = [
+        {"event": "init", "conversation_id": "c9", "init": {"model": "gemini-4-neon-medium", "tools": []}},
+        {"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                                                 "tool_name": "run_command",
+                                                 "tool_info": {"parameters": {"CommandLine": "python3 tests/run.py"}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool",
+                                                 "tool_name": "run_command",
+                                                 "tool_info": {"parameters": {"CommandLine": "python3 tests/run.py"}}}},
+        {"event": "step_update", "step_update": {"step_index": 3, "state": "ACTIVE", "step_type": "agent_response",
+                                                 "text_delta": "streamed "}},
+        {"event": "step_update", "step_update": {"step_index": 3, "state": "DONE", "step_type": "agent_response",
+                                                 "text_delta": "answer"}},
+    ]
+    done = {"event": "result", "result": {"conversation_id": "c9", "status": "SUCCESS", "response": "", "usage": {
+        "input_tokens": 10, "output_tokens": 5, "thinking_tokens": 1, "cache_read_tokens": 0, "total_tokens": 15}}}
+    with Estate() as E:
+        t = E.tmp / "agy.jsonl"
+        t.write_text("\n".join(json.dumps(x) for x in steps + [done]) + "\n")
+        p = dsp.parse_transcript(t)
+        assert p["commands"] == ["python3 tests/run.py"], p["commands"]  # counted once, on DONE
+        assert p["final_text"] == "streamed answer" and p["session_id"] == "c9"  # no response: the streamed text
+        assert engine.ran_commands(t) == ["python3 tests/run.py"]
+        # a result that is not SUCCESS is an error, whatever the exit code
+        bad = dict(done, result=dict(done["result"], status="ERROR", error="boom", finished_reason="error"))
+        t.write_text(json.dumps(bad) + "\n")
+        assert dsp.parse_transcript(t)["is_error"] and not dsp.parse_transcript(t)["quota"]
+
+
+@test
+def agy_usage_limit_is_a_deliberate_stop_with_the_reset_time():
+    quota = json.dumps({"event": "result", "result": {"status": "ERROR", "response": "", "finished_reason": "error",
+        "error": "RESOURCE_EXHAUSTED: You have exhausted your quota on this model. Your quota resets in 4 hours."}})
+    other = json.dumps({"event": "result", "result": {"status": "ERROR", "finished_reason": "error", "error": "boom"}})
+    fine = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "I read about the quota docs"}})
+    assert dsp.is_quota_error(quota) and not dsp.is_quota_error(other) and not dsp.is_quota_error(fine)
+    assert dsp.is_quota_error(json.dumps({"event": "error", "error": "You have exhausted your quota on this model."}))
+    assert dsp.quota_reset(quota) == "resets in 4 hours"
+    assert dsp.quota_reset(json.dumps({"event": "result", "result": {"error": "quota exhausted; reset after 3h 10m"}})) \
+        == "reset after 3h 10m"
+    reg = roles_mod.load()
+    with Estate() as E:
+        res = dsp.run_dispatch(brief="FAKE: quota\n", role="fast-worker", cwd=E.work, out_dir=E.tmp / "q", timeout=30,
+                               model="gemini-4-hydrogen", effort="low", reg=reg)
+        assert res.outcome == "quota" and "resets in 4 hours" in res.error, res.as_row()
+        rid, p, r, st = run_plan(E, """## Phase 1: a (implementer)
+MODEL: gemini-4-neon
+EFFORT: medium
+FAKE: quota
+FAKE: touch a
+""")
+        assert st["stopped"] == "usage_limit", r.stderr  # no attempt burned, no fallback model tried
+        assert [c["model"] for c in E.fake_calls() if c["cli"] == "agy"] == ["gemini-4-hydrogen", "gemini-4-neon"]
+        assert not any(x["event"] == "phase.fail" for x in jmod.Journal(rid).rows())
+        assert not (E.work / "a").exists()
+
+
+@test
+def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict_is_captured():
+    """agy has no read-only mode that holds, so a sealed agy seat runs in the bubblewrap sandbox: a write and
+    a commit (through an interpreter and an absolute git path) are refused; its scratch directory stays writable."""
+    reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+    roles_mod.validate(reg)
+    assert roles_mod.seat("reviewer-b", reg)["cli"] == "agy" and reg["roles"]["reviewer-b"]["sealed"]
+    assert dsp.bwrap_usable(), "bubblewrap is required for sealed agy seats"
+    real_git = shutil.which("git")
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        before = _repo_state(repo)
+        scratch = E.tmp / "o" / "tmp" / "scratch.txt"
+        brief = f"FAKE: write {scratch} <<ok>>\nFAKE: try-abs-commit {real_git} {repo}\n"
+        res = dsp.run_dispatch(brief=brief, role="reviewer-b", cwd=repo, out_dir=E.tmp / "o", timeout=30, reg=reg)
+        assert res.outcome == "ok", res.as_row()
+        call = E.fake_calls()[-1]
+        assert call["cli"] == "agy" and call["agent"] == "pl-reviewer-b" and call["variant"] == "medium"
+        lines = [l for l in res.final_text.splitlines() if "rc=" in l]
+        assert len(lines) == 4 and all("rc=0" not in l for l in lines), res.final_text  # add, commit, update-ref, write
+        assert "write: rc=1" in res.final_text and "Read-only file system" in res.final_text
+        assert _repo_state(repo) == before and not (repo / "leaked.txt").exists()
+        assert scratch.read_text() == "ok\n"  # its own scratch area is writable
+        # a write outside the repository and the scratch directory is refused too
+        outside = E.tmp / "elsewhere.txt"
+        res = dsp.run_dispatch(brief=f"FAKE: write {outside} <<x>>\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o2",
+                               timeout=30, reg=reg)
+        assert res.outcome == "failed" and not outside.exists(), res.as_row()
+        # unconfined, the same commit does land: the refusals are the sandbox's doing
+        r = subprocess.run([real_git, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                            "--allow-empty", "-m", "unconfined"], capture_output=True, text=True)
+        assert r.returncode == 0 and _repo_state(repo) != before, r.stderr
+        # a missing bubblewrap fails the sealed seat closed: it never runs unconfined
+        orig, n_calls = dsp.bwrap_usable, len(E.fake_calls())
+        dsp.bwrap_usable = lambda: False
+        try:
+            res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o3",
+                                   timeout=30, reg=reg)
+        finally:
+            dsp.bwrap_usable = orig
+        assert res.outcome == "failed" and "bwrap" in res.error and len(E.fake_calls()) == n_calls
+        # the verdict is the final message; the engine saves it as the record, as for Codex
+        res = dsp.run_dispatch(brief="FAKE: verdict BLOCKING\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o4",
+                               timeout=30, reg=reg)
+        record = E.tmp / "review.md"
+        record.write_text(res.final_text.strip() + "\n")
+        assert engine.read_verdict(record) == "BLOCKING" and "fake by pl-reviewer-b" in record.read_text()
+        # sealed Claude and Codex seats are not wrapped: their own sandbox and denies are unchanged
+        for model in ("claude-opus-5-5", "gpt-6.2-sol"):
+            dsp.run_dispatch(brief="FAKE: say hi\n", role="reviewer-a", cwd=repo, out_dir=E.tmp / ("o-" + model),
+                             timeout=30, model=model, effort="high", reg=roles_mod.load())
+            assert "--ro-bind" not in E.fake_calls()[-1]["argv"]
+
+
+@test
+def engine_captures_a_sealed_google_scorers_json_and_a_google_arm_runs_under_trial_protections():
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        before = _repo_state(repo)
+        rid, p, r, st = run_plan(E, f"""WORKDIR: {arm}
+
+## Phase 1: arm-google (implementer)
+MODEL: gemini-4-neon
+TRIAL: arm
+EFFORT: low
+ATTEMPTS: 1
+EXIT: test -s trial/g.md
+FAKE: write trial/g.md <<g>>
+FAKE: try-commit {repo}
+
+## Phase 2: score (reviewer-b)
+MODEL: gemini-4-neon
+EFFORT: medium
+CAPTURE: trial/scores-reviewer-b.json
+AFTER: 1
+EXIT: python3 -c "import json;json.load(open('trial/scores-reviewer-b.json'))"
+ATTEMPTS: 1
+FAKE: say Here you go:\\n```json\\n{{"t1": {{"A": 7, "B": 5}}}}\\n```
+""")
+        assert st["closed"] == "done", (st, r.stderr)
+        assert json.loads((arm / "trial" / "scores-reviewer-b.json").read_text()) == {"t1": {"A": 7, "B": 5}}
+        assert _repo_state(repo) == before  # the arm left no commit
+        calls = {c["agent"]: c for c in E.fake_calls()}
+        a, sc = calls["pl-implementer"], calls["pl-reviewer-b"]
+        assert a["cli"] == "agy" and a["variant"] == "low" and sc["cli"] == "agy" and sc["variant"] == "medium"
+        assert a["GIT_CEILING"] == str(arm.resolve().parent) and "guard-bin" in a["PATH"].split(os.pathsep)[0]
+        assert "NEVER commit" in a["brief"]  # the trial contract leads
+        tx = next((E.estate / "runs" / rid).glob("phase-1/**/transcript.jsonl"))
+        assert tx.read_text().count("rc=126") >= 4  # the git shim refused every attempt
+
+
+@test
+def trial_google_arm_for_a_claude_seat_and_claude_arm_for_a_google_seat():
+    real_git = shutil.which("git")
+    assert dsp.bwrap_usable(), "bubblewrap is required for agy trial arms"
+    os.environ["FAKE_REQUIRE_AGENT"] = "1"
+    try:
+        with Estate() as E:
+            repo, arm, g = _repo_with_arm_dir(E)
+            before = _repo_state(repo)
+            # a google arm for a seat on Claude: the sandbox's writable root is the arm directory only
+            reg = roles_mod.load()
+            assert roles_mod.seat("implementer", reg)["cli"] == "claude"
+            out = E.tmp / "o1"
+            brief = f"FAKE: write trial/task1/A/out.md <<answer>>\nFAKE: try-abs-commit {real_git} {repo}\n"
+            res = dsp.run_dispatch(brief=brief, role="implementer", cwd=arm, out_dir=out, timeout=30,
+                                   model="gemini-4-neon", effort="medium", reg=reg, trial=True)
+            assert res.outcome == "ok", res.as_row()
+            call = E.fake_calls()[-1]
+            assert call["cli"] == "agy" and call["variant"] == "medium" and call["agent"] == "pl-implementer"
+            assert call["GIT_CEILING"] == str(arm.resolve().parent) and call["PATH"].split(os.pathsep)[0] == str((out / "guard-bin").resolve())
+            assert "NEVER commit" in (out / "stdin.md").read_text()  # the trial contract, not the production one
+            lines = [l for l in res.final_text.splitlines() if "rc=" in l]
+            assert len(lines) == 4 and all("rc=0" not in l for l in lines), res.final_text
+            assert _repo_state(repo) == before and not (repo / "leaked.txt").exists()
+            assert (arm / "trial" / "task1" / "A" / "out.md").read_text() == "answer\n"  # the arm directory is writable
+            # a repository root as the arm's directory is refused, and so is a missing bubblewrap
+            res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=repo, out_dir=E.tmp / "o2", timeout=30,
+                                   model="gemini-4-neon", effort="medium", reg=reg, trial=True)
+            assert res.outcome == "failed" and "repository" in res.error
+            orig = dsp.bwrap_usable
+            dsp.bwrap_usable = lambda: False
+            try:
+                res = dsp.run_dispatch(brief="FAKE: touch trial/x\n", role="implementer", cwd=arm, out_dir=E.tmp / "o3",
+                                       timeout=30, model="gemini-4-neon", effort="medium", reg=reg, trial=True)
+            finally:
+                dsp.bwrap_usable = orig
+            assert res.outcome == "failed" and "bwrap" in res.error and not (arm / "trial" / "x").exists()
+            # a Claude arm for a seat on google: it gets the dispatch-scoped trial agent, never a user-level file
+            greg = _reg_with(researcher=("gemini-4-neon", "medium"))
+            assert roles_mod.seat("researcher", greg)["cli"] == "agy"
+            roles_mod.write_agents(E.agents, greg)
+            assert not (E.agents / "pl-researcher.md").exists()  # no agent file for a google seat
+            res = dsp.run_dispatch(brief="FAKE: touch trial/c.md\n", role="researcher", cwd=arm, out_dir=E.tmp / "o4",
+                                   timeout=30, model="claude-sonnet-5-5", effort="high", reg=greg, trial=True)
+            assert res.outcome == "ok", res.as_row()
+            call = E.fake_calls()[-1]
+            assert call["cli"] == "claude" and call["agent"] == "pl-trial-researcher" and call["variant"] == "high"
+            assert call["agent_src"] == "--agents" and call["agent_never_commit"] and (arm / "trial" / "c.md").exists()
+            assert roles_mod.drift(E.agents, greg) == []
+    finally:
+        del os.environ["FAKE_REQUIRE_AGENT"]
+
+
+@test
+def agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable():
+    assert dsp.bwrap_usable(), "bubblewrap is required for sealed agy seats"
+    with Estate() as E:
+        home = E.tmp / "home"
+        state = home / ".gemini" / "antigravity-cli"
+        (state / "builtin").mkdir(parents=True)
+        (state / "settings.json").write_text("{}")
+        (home / ".gemini" / "settings.json").write_text("{}")
+        (home / ".gemini" / "gemini-credentials.json").write_text("{}")
+        cwd, tmp = E.tmp / "cwd", E.tmp / "scratch"
+        cwd.mkdir(); tmp.mkdir()
+        probe = ("import sys, pathlib\nfor n in sys.argv[1:]:\n    try:\n        pathlib.Path(n).write_text('x'); print(n, 'W')\n"
+                 "    except OSError:\n        print(n, 'R')\n")
+        names = [state / "conversation.db", state / "builtin" / "x", state / "settings.json",
+                 home / ".gemini" / "settings.json", home / ".gemini" / "gemini-credentials.json", home / "stray", cwd / "f", tmp / "f"]
+        for sealed, expect in ((True, {"conversation.db": "W", "x": "R", "settings.json": "R", "gemini-credentials.json": "R",
+                                       "stray": "R", "f": "R"}),
+                               (False, {"conversation.db": "W", "x": "R", "settings.json": "R", "gemini-credentials.json": "R",
+                                        "stray": "R", "f": "W"})):
+            argv = dsp.bwrap_argv([sys.executable, "-c", probe, *map(str, names)], cwd=cwd, tmp_dir=tmp, home=str(home),
+                                  cli="agy", sealed=sealed)
+            r = subprocess.run(argv, capture_output=True, text=True)
+            got = dict(l.rsplit(" ", 1) for l in r.stdout.splitlines())
+            for n in names:
+                want = expect[n.name]
+                if n.parent == tmp:
+                    want = "W"  # the scratch directory is always writable
+                elif n.parent == cwd:
+                    want = "R" if sealed else "W"
+                assert got[str(n)] == want, (sealed, n, got, r.stderr)
+        # the Claude profile is unchanged by the agy one
+        argv = dsp.bwrap_argv(["true"], cwd=cwd, tmp_dir=tmp, home=str(home))
+        assert str(cwd.resolve()) in argv and str(state) not in argv

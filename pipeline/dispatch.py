@@ -8,12 +8,21 @@ Each seat's model family picks its CLI (roles.cli_of):
   codex   `codex exec --json --model <model> -c model_reasoning_effort=<effort>
            --sandbox read-only | --dangerously-bypass-approvals-and-sandbox
            --cd <cwd> -o <last-message> -`
+  agy     `agy --input-format stream-json --output-format stream-json --model <model>-<effort>
+           --dangerously-skip-permissions --disable-slash-commands --settings <deny rules> -p ""`
 
-Both read the brief on stdin. Codex gets the contract and role prompt ahead of the brief,
-since it has no agent files. Sealed Codex seats run in the read-only sandbox; unsealed ones run
-outside it (workspace-write makes .git read-only) under the generated execpolicy rules. The JSON event stream is written to a transcript file whose
-mtime is the liveness signal. Tokens and cost come from the Claude `result` event or
-the Codex `turn.completed` events.
+All three read the brief on stdin (agy: one NDJSON `{"event":"user","message":{"content":...}}`
+line). Codex and agy get the contract and role prompt ahead of the brief, since they have
+no agent files. Sealed Codex seats run in the read-only sandbox; unsealed ones run
+outside it (workspace-write makes .git read-only) under the generated execpolicy rules.
+agy has no read-only mode that holds (its file tools are not confined by --sandbox or --mode),
+so a sealed agy seat, and every agy trial arm, runs inside the bubblewrap mount namespace
+(bwrap_argv): sealed = nothing writable but its scratch directory and agy's own state; an arm
+= its own directory too. Unsealed agy seats run with --dangerously-skip-permissions (headless
+agy cannot prompt) plus deny rules for external posting, which agy still enforces. The JSON
+event stream is written to a transcript file whose mtime is the liveness signal. Tokens and
+cost come from the Claude `result` event, the Codex `turn.completed` events or the agy
+`result` event (agy reports no cost).
 
 Headless Claude Code start-up is kept lean (measured: about 2.4s -> 1.5s per launch on a
 one-line prompt): non-essential traffic off, claude.ai connectors and every MCP server
@@ -22,7 +31,7 @@ and per-machine prompt sections moved out of the system prompt so every worker s
 one prompt-cache prefix.
 
 PIPELINE_WORKER_BIN overrides both binaries (the suite uses a fake);
-PIPELINE_CLAUDE_BIN / PIPELINE_CODEX_BIN override one."""
+PIPELINE_CLAUDE_BIN / PIPELINE_CODEX_BIN / PIPELINE_AGY_BIN override one."""
 
 import json
 import os
@@ -39,7 +48,7 @@ from . import roles as roles_mod
 from .util import now_iso, now_ts
 from .usage import UsageAccumulator
 
-DEFAULT_BINS = {"claude": "claude", "codex": "codex"}
+DEFAULT_BINS = {"claude": "claude", "codex": "codex", "agy": "agy"}
 
 # Environment for headless Claude Code workers: skip start-up network round trips that
 # a disposable worker never uses, and keep the operator's claude.ai connectors (mail,
@@ -56,9 +65,22 @@ def model_arg(model: str, effort: str = None) -> str:
     return model.split("/", 1)[-1].split("#", 1)[0]
 
 
+def agy_model(model: str, effort: str = None) -> str:
+    """agy carries the effort in the model identifier (`agy models`: gemini-4-neon-medium), and
+    refuses --effort next to such an id, so the pair is joined here."""
+    base = model_arg(model)
+    return f"{base}-{effort}" if effort else base
+
+
+def agy_stdin(text: str) -> str:
+    """agy reads no plain-text prompt on stdin; with --input-format stream-json it takes one NDJSON
+    message per line and runs a turn for each. The brief is the one message."""
+    return json.dumps({"event": "user", "message": {"content": text}}) + "\n"
+
+
 def build_argv(*, binary: str, cli: str, agent: str, model: str, effort: str, cwd: Path = None,
                out_dir: Path = None, permissions: dict = None, sealed: bool = False,
-               trial: bool = False, agents_file: Path = None) -> list:
+               trial: bool = False, agents_file: Path = None, settings: dict = None) -> list:
     if cli == "claude":
         argv = [binary, "-p", "--output-format", "stream-json", "--verbose"]
         if agents_file is not None:  # trial arm: its agent is defined for this one invocation
@@ -98,6 +120,13 @@ def build_argv(*, binary: str, cli: str, agent: str, model: str, effort: str, cw
         if out_dir is not None:
             argv += ["-o", str(Path(out_dir) / "last-message.md")]
         argv.append("-")
+        return argv
+    if cli == "agy":
+        argv = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                "--model", agy_model(model, effort), "--dangerously-skip-permissions", "--disable-slash-commands"]
+        if settings:
+            argv += ["--settings", json.dumps(settings)]
+        argv += ["-p", ""]  # the prompt comes on stdin; -p only selects print mode
         return argv
     raise ValueError(f"unknown worker cli {cli!r}")
 
@@ -175,30 +204,40 @@ def bwrap_usable() -> bool:
 
 
 # Under $HOME a Claude arm may write only its own state: ~/.claude (sessions, projects, caches) and
-# ~/.claude.json. Not ~/.config, ~/.cache or anything else.
+# ~/.claude.json. Not ~/.config, ~/.cache or anything else. agy keeps its state (conversations,
+# sign-in token, logs) in ~/.gemini/antigravity-cli; the rest of ~/.gemini (settings, credentials,
+# trusted folders) is configuration and stays read-only.
 CLAUDE_WRITABLE_HOME = (".claude", ".claude.json")
 CLAUDE_READ_ONLY_IN_STATE = ("agents", "skills", "commands", "hooks", "plugins", "output-styles", "settings.json",
                              "settings.local.json", "CLAUDE.md", "keybindings.json")
+AGY_STATE = ".gemini/antigravity-cli"
+AGY_READ_ONLY_IN_STATE = ("builtin", "settings.json", "hooks.json", "mcp_config.json", "plugins", "skills")
+BWRAP_STATE = {"claude": (CLAUDE_WRITABLE_HOME, ".claude", CLAUDE_READ_ONLY_IN_STATE),
+               "agy": ((AGY_STATE,), AGY_STATE, AGY_READ_ONLY_IN_STATE)}
 
 
-def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None) -> list:
-    """Wrap a Claude trial arm's argv in a bubblewrap mount namespace: the whole filesystem is
-    read-only except the arm's cwd, its private TMPDIR, and the Claude CLI's own state under the
-    home directory (never its agents, settings or hooks). The Bash and git denies are string patterns an interpreter walks around (Python
-    running an absolute-path git, say); this is the barrier that holds whatever the worker executes:
-    the enclosing repository's .git is read-only, so nothing can commit, stage or move a ref, and
-    no file outside the writable roots can be written. Reads, network and the process table are
-    untouched."""
+def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: str = "claude",
+               sealed: bool = False) -> list:
+    """Wrap a worker's argv in a bubblewrap mount namespace: the whole filesystem is read-only except
+    the worker's cwd, its private TMPDIR, and the CLI's own state under the home directory (never
+    its agents, settings or hooks). The Bash and git denies are string patterns an interpreter walks
+    around (Python running an absolute-path git, say); this is the barrier that holds whatever the
+    worker executes: the enclosing repository's .git is read-only, so nothing can commit, stage or
+    move a ref, and no file outside the writable roots can be written. Reads, network and the process
+    table are untouched. sealed=True (a reviewer or scorer) drops the cwd from the writable roots:
+    only the scratch directory and the CLI's state can be written, and /tmp is left as it is
+    (read-only) so the seat can still read what lives there."""
     home = Path(home or os.path.expanduser("~"))
     cwd, tmp_dir = Path(cwd).resolve(), Path(tmp_dir).resolve()
+    state_names, state_root, state_ro = BWRAP_STATE[cli]
     out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent", "--new-session"]
     found = shutil.which(argv[0])
     exe = Path(found).resolve() if found else Path(argv[0])
     under_tmp = lambda p: str(p) == "/tmp" or str(p).startswith("/tmp/")
-    if not (under_tmp(cwd) or under_tmp(tmp_dir) or under_tmp(exe)):
+    if not sealed and not (under_tmp(cwd) or under_tmp(tmp_dir) or under_tmp(exe)):
         out += ["--tmpfs", "/tmp"]  # a private /tmp (nothing in use lives there)
-    writable = [cwd, tmp_dir] + [home / n for n in CLAUDE_WRITABLE_HOME if (home / n).exists()]
-    home_claude = home / ".claude"
+    writable = ([] if sealed else [cwd]) + [tmp_dir] + [home / n for n in state_names if (home / n).exists()]
+    state_dir = home / state_root
     # PIPELINE_TRIAL_RW: extra existing paths (os.pathsep-separated) the operator or the test suite
     # makes writable, e.g. the fake worker's call log. The worker cannot set its own launch environment.
     writable += [Path(x).resolve() for x in os.environ.get("PIPELINE_TRIAL_RW", "").split(os.pathsep)
@@ -209,9 +248,9 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None) -> lis
     # user-level agents, skills, commands, hooks, plugins, settings and CLAUDE.md. (Mounted after
     # the writable binds, so they win.) Everything else under $HOME, the global git config
     # (~/.gitconfig, ~/.config/git) included, is read-only already.
-    for n in CLAUDE_READ_ONLY_IN_STATE:
-        p = home / ".claude" / n
-        if p.exists() and home_claude in writable:
+    for n in state_ro:
+        p = state_dir / n
+        if p.exists() and state_dir in writable:
             out += ["--ro-bind", str(p), str(p)]
     return out + ["--"] + list(argv)
 
@@ -231,7 +270,7 @@ def write_trial_agent(role: str, out_dir: Path, reg: dict) -> tuple:
 
 
 def worker_stdin(cli: str, role: str, brief: str, trial: bool = False) -> str:
-    if cli == "codex":
+    if cli in ("codex", "agy"):
         return roles_mod.inline_prompt(role, trial=trial).rstrip() + "\n\n---\n\n" + brief
     return brief
 
@@ -241,8 +280,10 @@ _LIMIT_WORDS = re.compile(r"usage limit|rate limit|hit your limit|limit reached|
 
 def is_quota_error(text: str) -> bool:
     """True when a transcript shows the subscription refused the run for usage limits:
-    a Claude rate_limit_event whose status is "rejected", or a Codex error/turn.failed
-    event whose message names a usage or rate limit."""
+    a Claude rate_limit_event whose status is "rejected", a Codex error/turn.failed
+    event whose message names a usage or rate limit, or an agy `result` that did not succeed
+    (or `error` event) whose error names a quota ("You have exhausted your quota on this model.",
+    RESOURCE_EXHAUSTED)."""
     if not text:
         return False
     for line in text.splitlines():
@@ -262,6 +303,15 @@ def is_quota_error(text: str) -> bool:
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or ""
             if _LIMIT_WORDS.search(str(msg)):
                 return True
+        agy_ev = ev.get("event")
+        if agy_ev == "error":
+            if _LIMIT_WORDS.search(json.dumps(ev.get("error") or ev.get("message") or "")):
+                return True
+        elif agy_ev == "result":
+            res = ev.get("result") or {}
+            if isinstance(res, dict) and res.get("status") != "SUCCESS" \
+                    and _LIMIT_WORDS.search(json.dumps(res.get("error") or "")):
+                return True
     return False
 
 
@@ -276,7 +326,7 @@ def quota_reset(text: str):
             continue
         if info.get("status") == "rejected" and info.get("resetsAt"):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(info["resetsAt"])))
-    m = re.search(r"(?:try again in|resets? (?:in|at))\s+[^.\"\\]+", text or "", re.I)
+    m = re.search(r"(?:try again in|resets? (?:in|at|after))\s+[^.\"\\]+", text or "", re.I)
     return m.group(0) if m else None
 
 
@@ -421,33 +471,43 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         (out_dir / "result.json").write_text(json.dumps(result.as_row(), indent=1))
         return result
     perms = roles_mod.claude_permissions(role, reg, trial=trial) if cli == "claude" else None
+    sealed = bool(s.get("sealed"))
     agent, agents_file = s["agent"], None
     if cli == "claude" and trial:
         agent, agents_file = write_trial_agent(role, out_dir, reg)  # trial contract; the seat may be on Codex
     stdin_path = out_dir / "stdin.md"
     stdin_text = worker_stdin(cli, role, brief, trial=trial)
     stdin_path.write_bytes(stdin_text.encode("utf-8"))
+    feed_path = stdin_path
+    if cli == "agy":  # the same text, as the one NDJSON message agy reads
+        feed_path = out_dir / "stdin.ndjson"
+        feed_path.write_bytes(agy_stdin(stdin_text).encode("utf-8"))
     argv = build_argv(binary=worker_bin(cli), cli=cli, agent=agent, model=model, effort=effective_effort,
                       cwd=Path(cwd).resolve(), out_dir=out_dir.resolve(), permissions=perms,
-                      sealed=bool(s.get("sealed")), trial=trial,
-                      agents_file=agents_file.resolve() if agents_file else None)
+                      sealed=sealed, trial=trial,
+                      agents_file=agents_file.resolve() if agents_file else None,
+                      settings=roles_mod.agy_settings(role, reg) if cli == "agy" else None)
     full_env = dict(os.environ)
     if cli == "claude":
         full_env.update(CLAUDE_HEADLESS_ENV)
     full_env.update(env or {})
-    if trial and cli == "claude":
+    agy_sealed = cli == "agy" and sealed
+    if (cli == "claude" and trial) or (cli == "agy" and (trial or sealed)):
         # Filesystem barrier (see bwrap_argv). Fails closed: without it a Claude arm could write the
-        # repository through any interpreter, so the arm does not run.
+        # repository through any interpreter, and agy has no read-only mode of its own, so the
+        # seat does not run.
+        what = "Claude trial arm" if cli == "claude" else ("agy sealed seat" if sealed else "agy trial arm")
+        keep = "it read-only (scratch directory only)" if agy_sealed else "its writes inside the trial directory"
         if not bwrap_usable():
             result = DispatchResult(model=model, transcript=str(transcript), outcome="failed",
-                                    error="Claude trial arm needs a working `bwrap` (bubblewrap) to keep "
-                                          "its writes inside the trial directory; none is usable here")
+                                    error=f"{what} needs a working `bwrap` (bubblewrap) to keep "
+                                          f"{keep}; none is usable here")
             (out_dir / "result.json").write_text(json.dumps(result.as_row(), indent=1))
             return result
         tmp_dir = out_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         full_env["TMPDIR"] = str(tmp_dir.resolve())
-        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir)
+        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed)
     if trial:
         # Unqualified git finds no repository from the arm's cwd upward, and the git shim (first on
         # PATH) refuses every write subcommand, explicit repository path or not. Codex arms add a
@@ -463,7 +523,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     start = now_ts()
     result = DispatchResult(model=model, transcript=str(transcript))
     try:
-        with open(transcript, "wb") as tf, open(stdin_path, "rb") as sf:
+        with open(transcript, "wb") as tf, open(feed_path, "rb") as sf:
             proc = subprocess.Popen(argv, stdin=sf, stdout=tf, stderr=subprocess.STDOUT,
                                     cwd=str(cwd), env=full_env, start_new_session=True)
             result.pid = proc.pid
@@ -529,7 +589,7 @@ def _kill_group(proc):
 
 def parse_transcript(path: Path) -> dict:
     """Tokens, cost, session id, final text and executed shell commands from a worker
-    transcript. Reads Claude Code stream-json, Codex --json, and legacy DevPass events."""
+    transcript. Reads Claude Code stream-json, Codex --json, agy stream-json and legacy DevPass events."""
     tokens = {"input": 0, "output": 0, "reasoning": 0, "total": 0}
     empty = {"tokens": tokens, "cost": 0.0, "session_id": None, "final_text": "", "tail": "", "steps": 0,
              "quota": False, "usage": None, "is_error": False, "commands": []}
@@ -543,6 +603,7 @@ def parse_transcript(path: Path) -> dict:
     commands = []
     is_error = False
     result_text = None
+    agy_text = {}  # step_index -> text deltas
     for line in raw.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -555,7 +616,25 @@ def parse_transcript(path: Path) -> dict:
             continue
         acc.feed_line(line)
         t = ev.get("type")
-        session_id = (session_id or ev.get("session_id") or ev.get("thread_id") or ev.get("sessionID"))
+        session_id = (session_id or ev.get("session_id") or ev.get("thread_id") or ev.get("sessionID")
+                      or ev.get("conversation_id"))
+        agy_ev = ev.get("event")
+        if agy_ev == "step_update":  # agy
+            su = ev.get("step_update") or {}
+            if su.get("step_type") == "agent_response" and su.get("text_delta"):
+                agy_text.setdefault(su.get("step_index"), []).append(su["text_delta"])
+            elif su.get("step_type") == "tool" and su.get("state") == "DONE" and su.get("tool_name") == "run_command":
+                cmd = ((su.get("tool_info") or {}).get("parameters") or {}).get("CommandLine")
+                if cmd:
+                    commands.append(cmd)
+            continue
+        if agy_ev == "result":  # agy
+            res = ev.get("result") or {}
+            session_id = session_id or res.get("conversation_id") or None
+            is_error = res.get("status") != "SUCCESS" or bool(res.get("finished_reason"))
+            if isinstance(res.get("response"), str) and res["response"].strip():
+                result_text = res["response"]
+            continue
         if t == "assistant":  # Claude
             for c in (ev.get("message") or {}).get("content") or []:
                 if c.get("type") == "text" and c.get("text"):
@@ -601,6 +680,8 @@ def parse_transcript(path: Path) -> dict:
         "missing_fields": snap["missing_fields"],
         "telemetry_complete": snap["telemetry_complete"],
     }
+    if agy_text:
+        texts.append("".join(agy_text[max(agy_text, key=lambda k: (k is not None, k or 0))]))
     final_text = result_text if result_text else (texts[-1] if texts else "")
     return {
         "tokens": tokens, "cost": snap["cost"], "session_id": session_id, "final_text": final_text,

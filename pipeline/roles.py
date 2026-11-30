@@ -1,6 +1,6 @@
 """Role registry: role -> model seat, effort, tool grants, prompt. Each model family maps
 to the CLI that runs it (registry `clis`): anthropic seats run on Claude Code, openai
-seats on Codex. Renders Claude Code agent files and
+seats on Codex, google seats on Antigravity (agy). Renders Claude Code agent files and
 the Codex execpolicy rules (generated; hand-edits fail the drift guard). There are no
 fallback models."""
 
@@ -16,8 +16,12 @@ REVIEWERS = ("reviewer-a", "reviewer-b")
 DISPATCHABLE = ("implementer", "fast-worker", "lane-worker", "researcher", "document-writer", "frontend-worker") + REVIEWERS
 REQUIRED = ("interactive",) + DISPATCHABLE
 AGENT_PREFIX = "pl-"
-CLIS = ("claude", "codex")
-EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "codex": ("minimal", "low", "medium", "high", "xhigh")}
+CLIS = ("claude", "codex", "agy")
+# agy: the effort is part of the model identifier (`agy models` lists gemini-4-neon-low|medium|high|xhigh),
+# so only the levels those identifiers carry are accepted (its --effort help also names `max`; no
+# identifier on this account carries it).
+EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "codex": ("minimal", "low", "medium", "high", "xhigh"),
+           "agy": ("low", "medium", "high", "xhigh")}
 RETIRED_FIELDS = ("fallback", "quota_fallback")
 
 # Engine eyes and controls for the interactive seat (operator decision 2026-11-10): it
@@ -307,7 +311,7 @@ def render_agent(role: str, reg: dict, pin_model: bool = True, trial: bool = Fal
 
 
 def inline_prompt(role: str, trial: bool = False) -> str:
-    """Codex seats get no agent files: the contract and role prompt lead every brief."""
+    """Codex and agy seats get no agent files: the contract and role prompt lead every brief."""
     return (trial_contract() if trial else worker_contract()).rstrip() + "\n\n" + role_prompt(role).rstrip() + "\n"
 
 
@@ -316,6 +320,14 @@ codex_prompt = inline_prompt
 
 def _prefix_tokens(pattern: str) -> list:
     return pattern.rstrip("*").split()
+
+
+def agy_settings(role: str, reg: dict) -> dict:
+    """agy session settings: workers run with --dangerously-skip-permissions (agy's headless
+    mode cannot prompt), so external-channel posting is refused by explicit deny rules,
+    which agy still applies under that flag (verified: a denied `gh pr comment` is refused
+    while the next command runs)."""
+    return {"permissions": {"deny": [f"command({' '.join(_prefix_tokens(p))})" for p in EXTERNAL_CHANNEL_PATTERNS]}}
 
 
 def codex_rules() -> str:

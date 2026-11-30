@@ -3,7 +3,8 @@
 Date: 2026-11-07. Installed: Claude Code 2.1.319, codex-cli 0.167.0.
 
 DevPass Code is retired. A seat's model family picks its CLI (`clis` in
-roles/registry.json): anthropic seats run on Claude Code, openai seats on Codex.
+roles/registry.json): anthropic seats run on Claude Code, openai seats on Codex, google
+seats on Antigravity (`agy`, 1.5.20).
 
 ## Claude Code seats (`claude -p`)
 
@@ -77,6 +78,52 @@ codex exec --json --model gpt-6.1-sol -c model_reasoning_effort="high"
   dispatch's answer counts. Either reviewer can block.
 - Tokens come from `turn.completed` events. Codex reports no cost. An `error` or
   `turn.failed` event that names a usage or rate limit counts as a usage limit.
+
+## Google seats (`agy`)
+
+```
+agy --input-format stream-json --output-format stream-json --model gemini-4-neon-medium
+  --dangerously-skip-permissions --disable-slash-commands --settings '<deny rules>' -p ""
+```
+
+Checked against the installed binary (`agy --help`, `agy models`):
+
+- The effort is part of the model identifier. `agy models` lists `gemini-4-neon` and
+  `gemini-4-hydrogen` as `-low`, `-medium`, `-high` and `-xhigh`; the pipeline joins the
+  registry model and the seat's effort (`gemini-4-neon` + `medium` = `gemini-4-neon-medium`).
+  `--effort` next to such an id is refused ("conflicts with --effort"), an id without a
+  suffix next to `--effort` works but the pipeline never uses it, and an unlisted id exits 1
+  with the list of available models. Accepted efforts: low, medium, high, xhigh.
+- The brief goes on stdin as one NDJSON line, `{"event":"user","message":{"content":"..."}}`,
+  with `-p ""` (`-p` needs an argument, and a non-empty one is refused next to
+  `--input-format stream-json`). Plain-text stdin is not read. This avoids the 128 KiB argv limit.
+- agy has no agent files: the contract and role prompt lead the brief, as for Codex.
+- Output is `init`, `step_update` and `result` events. The final message is
+  `result.response`; shell commands are the DONE `run_command` steps; tokens are
+  `result.usage` (`input_tokens` is the fresh input, `cache_read_tokens` is separate,
+  `output_tokens` includes `thinking_tokens`; no cost is reported). A `result` whose
+  `status` is not `SUCCESS` is a failure (a refused model id exits 1).
+- Unsealed seats run with `--dangerously-skip-permissions` (headless agy cannot prompt) and
+  the external-posting patterns as `--settings` deny rules, which agy still enforces under
+  that flag (verified: a denied `gh pr comment` is refused and the next command runs).
+  agy cannot limit its tools to a role's tool list; a seat can use all of them (shell, file
+  edits, `search_web`, `read_url_content`).
+- agy has no read-only mode the pipeline can rely on: its `--sandbox` is a terminal sandbox
+  (shell commands only, not its file tools) and `--mode` (accept-edits, auto, plan) is a
+  permission mode, not a filesystem barrier; neither was tested as a barrier. A sealed seat (a reviewer or scorer) and every trial arm therefore
+  run inside the bubblewrap mount namespace used for Claude trial arms: the whole filesystem
+  is read-only except the seat's scratch directory (its `TMPDIR`, `<out>/tmp`) and agy's own
+  state, `~/.gemini/antigravity-cli` (with its `builtin`, `plugins`, `skills`, `settings.json`,
+  `hooks.json` and `mcp_config.json` read-only). A sealed seat's working directory is
+  read-only, so it can neither write the repository nor commit (`Read-only file system`);
+  a trial arm's is writable and sits below the repository, with the git shim and
+  `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
+  dispatch fails closed. Reads, network and the process table are untouched, so the
+  researcher's web access and `pipeline` commands work.
+- The final message is the review record or the CAPTURE JSON, exactly as for Codex.
+- A `result` (or `error` event) whose error names a quota (`You have exhausted your quota on
+  this model.`, `RESOURCE_EXHAUSTED`) is a usage limit: a deliberate stop, no fallback model.
+  A reset time is reported when the text gives one (`resets in ...`, `reset after ...`).
 
 ## Interactive seat
 

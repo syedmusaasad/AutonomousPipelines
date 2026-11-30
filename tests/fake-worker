@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Fake worker CLI for the characterization suite. Stands in for both worker CLIs:
+"""Fake worker CLI for the characterization suite. Stands in for the three worker CLIs:
 
   claude  `claude -p --output-format stream-json --verbose --agent pl-<role>
           --model M --effort E ...` -> Claude Code stream-json events
   codex   `codex exec --json --model M -c model_reasoning_effort="E" ... -`
           -> Codex --json events (agent comes from $PIPELINE_ROLE)
+  agy     `agy --input-format stream-json --output-format stream-json --model M-E ... -p ""`
+          -> Antigravity stream-json events; the brief is one NDJSON `{"event":"user","message":
+          {"content": ...}}` line on stdin; the effort is the model id's suffix (agent comes from
+          $PIPELINE_ROLE). Like the real agy it refuses --effort next to a suffixed id and an id
+          without a known suffix.
 
 Rejects the retired DevPass argv (`run`, --format, --file, --auto, --variant, --dir) as
 the real CLIs would. Reads the brief from stdin, takes its working directory from the
@@ -50,7 +55,8 @@ import shlex
 import sys
 import time
 
-MODE = "codex" if sys.argv[1:2] == ["exec"] else "claude"
+MODE = "codex" if sys.argv[1:2] == ["exec"] else "agy" if "--input-format" in sys.argv[1:] else "claude"
+AGY_EFFORTS = ("low", "medium", "high", "xhigh")
 SESSION = "ses_fake"
 
 
@@ -59,6 +65,11 @@ def out(ev):
 
 
 def emit_start(model):
+    if MODE == "agy":
+        out({"event": "init", "conversation_id": SESSION, "init": {"model": model, "cwd": os.getcwd(),
+                                                                  "tools": ["run_command", "write_to_file"],
+                                                                  "permission_mode": "always-proceed"}})
+        return
     if MODE == "claude":
         out({"type": "system", "subtype": "init", "session_id": SESSION, "model": model})
     else:
@@ -67,6 +78,10 @@ def emit_start(model):
 
 
 def emit_text(text):
+    if MODE == "agy":
+        out({"event": "step_update", "step_update": {"conversation_id": SESSION, "step_index": 9, "state": "ACTIVE",
+                                                     "step_type": "agent_response", "text_delta": text}})
+        return
     if MODE == "claude":
         out({"type": "assistant", "session_id": SESSION,
              "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
@@ -75,6 +90,11 @@ def emit_text(text):
 
 
 def emit_command(cmd, n):
+    if MODE == "agy":
+        out({"event": "step_update", "step_update": {"conversation_id": SESSION, "step_index": n, "state": "DONE",
+             "step_type": "tool", "tool_name": "run_command",
+             "tool_info": {"name": "run_command", "parameters": {"CommandLine": cmd}}}})
+        return
     if MODE == "claude":
         out({"type": "assistant", "session_id": SESSION, "message": {"role": "assistant", "content": [
             {"type": "tool_use", "id": f"toolu_ran_{n}", "name": "Bash", "input": {"command": cmd}}]}})
@@ -84,6 +104,14 @@ def emit_command(cmd, n):
 
 
 def emit_finish(text, code):
+    if MODE == "agy":
+        res = {"conversation_id": SESSION, "status": "SUCCESS" if code == 0 else "ERROR", "response": text,
+               "usage": {"input_tokens": 1000, "output_tokens": 234, "thinking_tokens": 34,
+                         "cache_read_tokens": 0, "total_tokens": 1234}}
+        if code != 0:
+            res["finished_reason"] = "error"
+        out({"event": "result", "result": res})
+        return
     if MODE == "claude":
         out({"type": "result", "subtype": "success" if code == 0 else "error_during_execution",
              "is_error": code != 0, "result": text, "session_id": SESSION, "num_turns": 1,
@@ -98,6 +126,12 @@ def emit_finish(text, code):
 
 
 def emit_quota_error():
+    if MODE == "agy":
+        out({"event": "result", "result": {"conversation_id": SESSION, "status": "ERROR", "response": "",
+                                           "error": "RESOURCE_EXHAUSTED: You have exhausted your quota on this "
+                                                    "model. Your quota resets in 4 hours",
+                                           "finished_reason": "error"}})
+        return
     if MODE == "claude":
         out({"type": "rate_limit_event", "session_id": SESSION,
              "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1794056400}})
@@ -168,9 +202,36 @@ def main():
         agent = "pl-" + os.environ.get("PIPELINE_ROLE", "")
         variant = args.get("c:model_reasoning_effort")
     else:
-        print(f"error: unknown worker mode {MODE!r}", file=sys.stderr, flush=True)
-        sys.exit(2)
-    brief = sys.stdin.read()
+        agy_effort = args.get("effort")
+        if args.get("input-format") != "stream-json" or args.get("output-format") != "stream-json" or "-p" not in argv:
+            print("error: agy headless runs need -p with --input-format and --output-format stream-json",
+                  file=sys.stderr, flush=True)
+            sys.exit(2)
+        base, _, suffix = model.rpartition("-")
+        if suffix not in AGY_EFFORTS or not base:
+            print(f"error: invalid model selection (--model {model!r}): model {model} is not recognized as a known "
+                  "model or custom model in settings", file=sys.stderr, flush=True)
+            sys.exit(1)
+        if agy_effort:
+            print(f"error: invalid model selection (--model {model!r} --effort {agy_effort!r}): --model {model} "
+                  f"conflicts with --effort={agy_effort}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        agent_src, agent_prompt = None, ""
+        agent = "pl-" + os.environ.get("PIPELINE_ROLE", "")
+        variant, model = suffix, base
+    raw_in = sys.stdin.read()
+    if MODE == "agy":
+        brief = ""
+        for line in raw_in.splitlines():
+            if line.strip():
+                ev = json.loads(line)
+                if ev.get("event") != "user":
+                    print(f'warning: ignoring unsupported stream input message event "{ev.get("event")}"',
+                          file=sys.stderr, flush=True)
+                    continue
+                brief += (ev.get("message") or {}).get("content") or ""
+    else:
+        brief = raw_in
     is_retry = "Previous attempt failed" in brief
     env = os.environ
 

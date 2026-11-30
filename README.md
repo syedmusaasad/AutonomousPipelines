@@ -3,8 +3,10 @@
 A plan-driven engine that dispatches headless coding workers. The operator talks to one
 interactive agent; everything else is machinery. Work outside the journal did not happen.
 
-Workers run on two CLIs: Claude Code (`claude -p`, a Claude subscription) for the
-Anthropic seats and Codex (`codex exec`, a ChatGPT subscription) for the OpenAI seats.
+Workers run on three CLIs: Claude Code (`claude -p`, a Claude subscription) for the
+Anthropic seats, Codex (`codex exec`, a ChatGPT subscription) for the OpenAI seats and
+Antigravity (`agy -p`, a Google sign-in) for the Google seats (`gemini-4-neon`,
+`gemini-4-hydrogen`). No seat sits on Antigravity yet; the backend is ready for one.
 
 ## Install
 
@@ -14,6 +16,7 @@ git clone <this repo> && cd pipeline
 export PATH="$HOME/.system/bin:$PATH"
 claude          # sign in once (Claude subscription)
 codex login     # sign in once (ChatGPT subscription; fast-worker, researcher, reviewer-b)
+agy             # sign in once, only to seat a Gemini model (Antigravity CLI)
 pl              # the interactive seat
 ```
 

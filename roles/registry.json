@@ -1,5 +1,5 @@
 {
-  "_comment": "Role -> model seat. Each model family maps to the CLI that runs it (`clis`): anthropic seats run as headless Claude Code (`claude -p`), openai seats as headless Codex (`codex exec`). There are no fallback models. Model changes happen only through `pipeline trial`; vendor benchmarks nominate, never decide. `pipeline render-agents` regenerates the Claude Code agent files from this registry and the suite diffs them (drift guard).",
+  "_comment": "Role -> model seat. Each model family maps to the CLI that runs it (`clis`): anthropic seats run as headless Claude Code (`claude -p`), openai seats as headless Codex (`codex exec`), google seats (gemini-4-neon, gemini-4-hydrogen) as headless Antigravity (`agy -p`; the effort is part of the agy model id, e.g. gemini-4-neon-medium; a sealed agy seat runs in the bubblewrap read-only sandbox). There are no fallback models. Model changes happen only through `pipeline trial`; vendor benchmarks nominate, never decide. `pipeline render-agents` regenerates the Claude Code agent files from this registry and the suite diffs them (drift guard).",
   "families": {
     "anthropic": [
       "claude-"
@@ -9,11 +9,15 @@
       "o1",
       "o3",
       "o4"
+    ],
+    "google": [
+      "gemini-"
     ]
   },
   "clis": {
     "anthropic": "claude",
-    "openai": "codex"
+    "openai": "codex",
+    "google": "agy"
   },
   "browser": {
     "endpoint": "http://127.0.0.1:19222",
