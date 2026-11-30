@@ -4690,6 +4690,20 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
         r = subprocess.run([real_git, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
                             "--allow-empty", "-m", "unconfined"], capture_output=True, text=True)
         assert r.returncode == 0 and _repo_state(repo) != before, r.stderr
+        # a push of an existing ref does not write the local repository: the git shim and the deny rule refuse it
+        remote = E.tmp / "remote.git"
+        subprocess.run([real_git, "init", "-q", "--bare", str(remote)], check=True)
+        subprocess.run([real_git, "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+        res = dsp.run_dispatch(brief=f"FAKE: try-push {repo}\n", role="reviewer-b", cwd=repo, out_dir=E.tmp / "o-push",
+                               timeout=30, reg=reg)
+        assert res.outcome == "ok" and "push: rc=0" not in res.final_text and "refused" in res.final_text, res.final_text
+        assert "command(git push)" in roles_mod.agy_settings("reviewer-b", reg)["permissions"]["deny"]
+        assert subprocess.run([real_git, "-C", str(remote), "show-ref"], capture_output=True, text=True).stdout == ""
+        # (an unsealed google seat is not shimmed: the same push lands, so the refusal is the sealed seat's)
+        res = dsp.run_dispatch(brief=f"FAKE: try-push {repo}\n", role="implementer", cwd=repo, out_dir=E.tmp / "o-push2",
+                               timeout=30, model="gemini-4-neon", effort="medium", reg=reg)
+        assert "push: rc=0" in res.final_text, res.final_text
+        assert subprocess.run([real_git, "-C", str(remote), "show-ref"], capture_output=True, text=True).stdout != ""
         # a missing bubblewrap fails the sealed seat closed: it never runs unconfined
         orig, n_calls = dsp.bwrap_usable, len(E.fake_calls())
         dsp.bwrap_usable = lambda *a, **k: False
@@ -4773,6 +4787,7 @@ def agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_disca
         assert time.time() - t0 < 30, "the worker was not killed on first use"
         assert res.outcome == "tool_violation" and res.tool_violation == {"tool": "search_web", "grant": "webfetch"}, res.as_row()
         assert "search_web" in res.error and "discarded" in res.error
+        assert not (E.work / "made.txt").exists(), "the violating worker's file was left in the worktree"
         assert res.final_text == "" and res.deliverables == [] and "leaked" not in json.dumps(res.as_row())
         assert json.loads((E.tmp / "v1" / "result.json").read_text())["tool_violation"]["tool"] == "search_web"
         # it also fails a worker that finished before the watcher saw the step
@@ -4817,6 +4832,37 @@ FAKE: tool search_web
         assert "phase.fail" in [x["event"] for x in jmod.Journal(rid).rows()], r.stderr
         ends = [x for x in jmod.Journal(rid).rows() if x["event"] == "dispatch.end"]
         assert ends[-1]["outcome"] == "tool_violation" and ends[-1]["tool_violation"]["tool"] == "search_web", ends
+
+
+@test
+def a_tool_violation_undoes_what_the_worker_wrote_to_its_working_directory():
+    """The result is discarded and so is the output: files, commits and the index it left are undone, and what
+    was there before (tracked edits, untracked files) is kept, so the next attempt cannot reuse the output."""
+    reg = roles_mod.load()
+    real_git = shutil.which("git")
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        (repo / "README").write_text((repo / "README").read_text() + "dirty before\n")
+        (repo / "mine.txt").write_text("untracked before\n")
+        before = _repo_state(repo)
+        head = subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+        brief = f"FAKE: try-abs-commit {real_git} {repo}\nFAKE: touch sub/deep/new.txt\nFAKE: tool search_web\nFAKE: say leaked\n"
+        res = dsp.run_dispatch(brief=brief, role="implementer", cwd=repo, out_dir=E.tmp / "u1", timeout=60,
+                               model="gemini-4-neon", effort="medium", reg=reg)
+        assert res.outcome == "tool_violation" and "undone" in res.error, res.as_row()
+        assert not (repo / "leaked.txt").exists() and not (repo / "sub").exists()
+        assert subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout == head
+        assert subprocess.run([real_git, "-C", str(repo), "show-ref"], capture_output=True, text=True).stdout.count("leak") == 0
+        assert (repo / "README").read_text().endswith("dirty before\n") and (repo / "mine.txt").read_text() == "untracked before\n"
+        after = _repo_state(repo)
+        assert after[:3] == before[:3] and after[4:] == before[4:], (before, after)  # (the index file's own bytes may differ)
+        # a trial arm's directory (not a repository): restored from a copy
+        (arm / "kept.txt").write_text("before\n")
+        res = dsp.run_dispatch(brief="FAKE: write kept.txt <<changed>>\nFAKE: touch new.txt\nFAKE: tool search_web\n",
+                               role="implementer", cwd=arm, out_dir=E.tmp / "u2", timeout=60, model="gemini-4-neon",
+                               effort="medium", reg=reg, trial=True)
+        assert res.outcome == "tool_violation" and "undone" in res.error, res.as_row()
+        assert (arm / "kept.txt").read_text() == "before\n" and not (arm / "new.txt").exists()
 
 
 @test

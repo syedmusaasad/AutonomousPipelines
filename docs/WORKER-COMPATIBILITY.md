@@ -130,7 +130,11 @@ Checked against the installed binary (`agy --help`, `agy models`):
   request may have gone out (its result is never returned or used); a tool agy exposes under a name
   not in the list is not seen (MCP tools via `call_mcp_tool`: no MCP server is configured for
   these runs). `edit` is the one grant agy prevents (the deny rule above): a refused edit is not a
-  violation.
+  violation. When a dispatch fails this way the working directory is put back as it was before the worker
+  ran (`dispatch._snapshot_workdir` / `_restore_workdir`): in a git work tree the worker's commits, refs, index
+  changes, new files and edits to files it had not been handed are undone (tracked edits and untracked files
+  that were there before are kept; the index comes back unstaged); a trial arm's directory is restored from a
+  copy. Writes outside the working directory (its `TMPDIR`, other paths) and requests already sent are not undone.
 - agy has no read-only mode the pipeline can rely on: its `--sandbox` is a terminal sandbox
   (shell commands only, not its file tools) and `--mode` (accept-edits, auto, plan) is a
   permission mode, not a filesystem barrier; neither was tested as a barrier. A sealed seat (a reviewer or scorer) and every trial arm therefore
@@ -147,7 +151,10 @@ Checked against the installed binary (`agy --help`, `agy models`):
   refresh token did not rotate across a refresh (checked), so the access-token refresh a sealed
   run makes inside the overlay is thrown away and the next run simply refreshes again; it cannot
   sign the operator out. A sealed seat's working
-  directory is read-only, so it can neither write the repository nor commit (`Read-only file system`);
+  directory is read-only, so it can neither write the repository nor commit (`Read-only file system`).
+  A `git push` of an existing ref would update a remote without writing the repository, so a sealed
+  seat also finds the git shim first on PATH (read-only subcommands only, push refused whatever `-C` or
+  `--git-dir` says) and the deny rule `command(git push)`, as the sealed Claude path denies `git push`;
   a trial arm's is writable and sits below the repository, with the git shim and
   `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
   dispatch fails closed. Reads, network and the process table are untouched, so the

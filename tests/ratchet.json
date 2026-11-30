@@ -1,6 +1,7 @@
 {
- "min_tests": 325,
+ "min_tests": 326,
  "required": [
+  "a_tool_violation_undoes_what_the_worker_wrote_to_its_working_directory",
   "adopt_does_not_touch_execution_state",
   "adopt_refusals",
   "adopt_rekeys_row_and_appends_receipt",

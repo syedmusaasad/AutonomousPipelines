@@ -358,6 +358,8 @@ def agy_settings(role: str, reg: dict) -> dict:
     deny = [f"command({' '.join(_prefix_tokens(p))})" for p in EXTERNAL_CHANNEL_PATTERNS]
     if not s["tools"].get("edit"):
         deny.append("write_file(/)")
+    if s.get("sealed"):
+        deny.append("command(git push)")  # as the sealed Claude path denies `git push *`
     return {"permissions": {"deny": deny}}
 
 

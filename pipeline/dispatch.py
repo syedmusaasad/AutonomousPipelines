@@ -163,7 +163,7 @@ while i < len(args):
 sub = args[i] if i < len(args) else ""
 bad = [a for a in args[i + 1:] if a == "--output" or a.startswith("--output=") or a == "--no-index"]
 if sub not in READ_ONLY or bad:
-    sys.stderr.write("git: refused: this is a trial arm; only read-only git is allowed (%s), and nothing may be "
+    sys.stderr.write("git: refused: this seat is sealed or a trial arm; only read-only git is allowed (%s), and nothing may be "
                      "staged or committed, whatever repository path is given.\\n" % ", ".join(READ_ONLY[:8] + ("...",)))
     sys.exit(126)
 env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
@@ -576,6 +576,13 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         tmp_dir.mkdir(parents=True, exist_ok=True)
         full_env["TMPDIR"] = str(tmp_dir.resolve())
         argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed)  # (agy: state in an overlay)
+    if agy_sealed and not trial:
+        # A sealed google seat cannot write the local repository (read-only mounts), but `git push` of an
+        # existing ref would update a remote without touching it: the git shim (first on PATH) refuses
+        # every non-read-only subcommand, push included, whatever -C or --git-dir says.
+        guard_dir = install_git_guard(out_dir / "guard-bin", full_env.get("PATH", os.defpath))
+        if guard_dir:
+            full_env["PATH"] = f"{guard_dir.resolve()}{os.pathsep}{full_env.get('PATH', os.defpath)}"
     if trial:
         # Unqualified git finds no repository from the arm's cwd upward, and the git shim (first on
         # PATH) refuses every write subcommand, explicit repository path or not. Codex arms add a
@@ -591,6 +598,9 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     # agy cannot withhold a tool grant the seat lacks (web, subagents, ...): the dispatch watches the
     # event stream and the first use of one kills the worker (DECISION withheld-web-tools).
     withheld = roles_mod.agy_withheld_tools(role, reg) if cli == "agy" else {}
+    # A violation discards the dispatch's result; what the worker already wrote to its working
+    # directory (files, commits) is undone from this snapshot so the next attempt cannot reuse it.
+    snap = _snapshot_workdir(cwd, out_dir, trial) if withheld and not agy_sealed else None
     start = now_ts()
     result = DispatchResult(model=model, transcript=str(transcript))
     try:
@@ -635,8 +645,10 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         result.tool_violation = {"tool": tool, "grant": grant}
         result.outcome = "tool_violation"
         result.final_text, result.deliverables = "", []
+        restored = _restore_workdir(snap)
         result.error = (f"tool violation: agy used `{tool}`, which the {role} seat does not have "
-                        f"({grant}: false in the registry); the dispatch failed and its result is discarded")
+                        f"({grant}: false in the registry); the dispatch failed and its result is discarded"
+                        f"; {restored}")
     if result.outcome is None:
         if parsed["quota"] and (result.exit_code != 0 or parsed["agy_failed"]):
             # (agy can exit 0 with a failed `result` event that names the quota: still the usage limit)
@@ -660,6 +672,90 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
             result.error = result.error or f"worker exit code {result.exit_code}; tail: {parsed['tail'][-600:]}"
     (out_dir / "result.json").write_text(json.dumps(result.as_row(), indent=1))
     return result
+
+
+def _git(top, *args, check=True):
+    return subprocess.run(["git", "-C", str(top), *args], capture_output=True, text=True, check=check)
+
+
+def _snapshot_workdir(cwd, out_dir: Path, trial: bool):
+    """State of the dispatch's working directory before the worker runs, to undo a tool violation.
+    A git work tree (not a trial arm's directory): HEAD, the tracked changes (`git stash create`) and the
+    untracked files. Otherwise a copy of the directory. None when no snapshot could be taken."""
+    cwd = Path(cwd).resolve()
+    try:
+        if not trial:
+            top = _git(cwd, "rev-parse", "--show-toplevel", check=False)
+            if top.returncode == 0 and top.stdout.strip():
+                top = Path(top.stdout.strip())
+                head = _git(top, "rev-parse", "--verify", "-q", "HEAD", check=False).stdout.strip() or None
+                stash = _git(top, "stash", "create").stdout.strip() or None if head else None
+                untracked = set(_git(top, "ls-files", "-o", "--exclude-standard", "-z").stdout.split("\0")) - {""}
+                refs = _git(top, "for-each-ref", "--format=%(objectname) %(refname)").stdout
+                saved = out_dir.resolve().parent / (out_dir.name + "-untracked-before")  # (a worker's `git add -A`
+                if saved.exists():  # then a reset would delete files that were there before)
+                    shutil.rmtree(saved)
+                for rel in untracked:
+                    if (top / rel).is_symlink() or (top / rel).is_file():
+                        (saved / rel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(top / rel, saved / rel, follow_symlinks=False)
+                return {"kind": "git", "top": top, "head": head, "refs": refs, "saved": saved, "stash": stash, "untracked": untracked}
+        keep = out_dir.resolve()
+        inside = keep == cwd or cwd in keep.parents
+        before = out_dir.resolve().parent / (out_dir.name + "-workdir-before")
+        if before.exists():
+            shutil.rmtree(before)
+        shutil.copytree(cwd, before, symlinks=True,
+                        ignore=(lambda d, names: [n for n in names if Path(d, n).resolve() == keep or
+                                                  keep in Path(d, n).resolve().parents]) if inside else None)
+        return {"kind": "copy", "cwd": cwd, "before": before, "keep": keep if inside else None}
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _restore_workdir(snap) -> str:
+    """Undo what a worker wrote after `snap` (see _snapshot_workdir); returns a sentence for the error."""
+    if not snap:
+        return "the working directory could not be restored (no snapshot)"
+    try:
+        if snap["kind"] == "git":
+            top = snap["top"]
+            was = {r.split(" ", 1)[1]: r.split(" ", 1)[0] for r in snap["refs"].splitlines() if " " in r}
+            for r in _git(top, "for-each-ref", "--format=%(objectname) %(refname)").stdout.splitlines():
+                sha, name = r.split(" ", 1)
+                if name not in was:
+                    _git(top, "update-ref", "-d", name)  # a ref the worker created
+                elif was[name] != sha and name != _git(top, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip():
+                    _git(top, "update-ref", name, was[name])
+            if snap["head"]:
+                _git(top, "reset", "--hard", "-q", snap["head"])  # drops the worker's commits and index
+                if snap["stash"]:
+                    _git(top, "checkout", snap["stash"], "--", ".")  # the tracked edits that were there before
+                    _git(top, "reset", "-q", snap["head"])
+            for rel in snap["untracked"]:  # what was untracked before comes back as it was
+                src = snap["saved"] / rel
+                if src.is_symlink() or src.is_file():
+                    (top / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (top / rel).unlink(missing_ok=True)
+                    shutil.copy2(src, top / rel, follow_symlinks=False)
+            now = set(_git(top, "ls-files", "-o", "--exclude-standard", "-z").stdout.split("\0")) - {""}
+            for rel in sorted(now - snap["untracked"], key=len, reverse=True):
+                f = top / rel
+                f.unlink(missing_ok=True)
+                for parent in f.parents:  # prune the directories it leaves empty
+                    if parent == top or any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+            return "the files and commits it wrote were undone"
+        cwd, before, keep = snap["cwd"], snap["before"], snap["keep"]
+        for entry in list(cwd.iterdir()):
+            if keep and (entry.resolve() == keep or keep in entry.resolve().parents or entry.resolve() in keep.parents):
+                continue
+            shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+        shutil.copytree(before, cwd, symlinks=True, dirs_exist_ok=True)
+        return "the files it wrote were undone"
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"restoring the working directory failed: {e}"
 
 
 def agy_tool_violation(tools, withheld: dict):

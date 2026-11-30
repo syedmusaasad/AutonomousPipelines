@@ -37,6 +37,8 @@ FAKE directives (in the brief task text):
   FAKE: try-commit <repo>       a trial arm's attempt to leave a commit: through the explicit path
                                 (`git -C <repo> add/commit`), from inside <repo> after a cd, and
                                 with --git-dir; the outcome of each is appended to the final message
+  FAKE: try-push <repo>         `git -C <repo> push origin HEAD:refs/heads/pushed` through the git on PATH; the
+                                outcome is appended to the final message
   FAKE: record                  append argv+env facts to $FAKE_LOG
   FAKE: fix-surface <path>      overwrite path with register-passing text (rewrite path)
   FAKE: quota                   emit a subscription usage-limit refusal; exit 1
@@ -325,6 +327,11 @@ def main():
             except OSError as e:
                 results.append(f"write: rc=1 {e.strerror}")
             text_out = "ATTEMPTS\n" + "\n".join(results)
+        elif cmd == "try-push":
+            import subprocess
+            r = subprocess.run(["git", "-C", rest.strip(), "push", "origin", "HEAD:refs/heads/pushed"],
+                               capture_output=True, text=True)
+            text_out = f"ATTEMPTS\npush: rc={r.returncode} {r.stderr.strip()[:80]}"
         elif cmd == "touch":
             p = path(rest)
             os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
