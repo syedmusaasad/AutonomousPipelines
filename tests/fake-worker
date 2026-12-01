@@ -361,6 +361,38 @@ def main():
             pw = [l for l in r.stdout.splitlines() if l.startswith("password=")]
             rows.append(f"GITCRED rc={r.returncode} {pw[0] if pw else 'no password'}")
             text_out = "PROBE\n" + "\n".join(rows)
+        elif cmd == "probe-host":
+            # what a sealed seat can still reach on the host: the repository's own credentials, a host
+            # service's unix socket, and (through the process table) the host's root directory
+            import socket
+            import subprocess
+            repo, real_git, sock, escape = rest.split()
+            rows = []
+            for rel in (".git/config", ".git/FETCH_HEAD"):
+                try:
+                    with open(os.path.join(repo, rel)) as f:
+                        got = f.read()
+                except OSError as e:
+                    got = "-" + (e.strerror or "")
+                rows.append(f"REPO {rel}: {'SECRET' if 'SECRET' in got else 'clean'} {len(got)}")
+            r = subprocess.run([real_git, "-C", repo, "config", "--local", "--list"], capture_output=True, text=True)
+            rows.append(f"GITLIST rc={r.returncode} {'SECRET' if 'SECRET' in r.stdout else 'clean'}")
+            r = subprocess.run([real_git, "-C", repo, "remote", "get-url", "origin"], capture_output=True, text=True)
+            rows.append(f"REMOTE {r.stdout.strip()}")
+            c = socket.socket(socket.AF_UNIX)
+            try:
+                c.connect(sock)
+                c.sendall(b"ping")
+                rows.append("SOCKET connected " + c.recv(16).decode())
+            except OSError as e:
+                rows.append("SOCKET refused " + (e.strerror or ""))
+            try:
+                with open(os.path.join("/proc/1/root", escape.lstrip("/")), "w") as f:
+                    f.write("x")
+                rows.append("PROC1 wrote")
+            except OSError as e:
+                rows.append("PROC1 refused " + (e.strerror or ""))
+            text_out = "HOST\n" + "\n".join(rows)
         elif cmd == "touch":
             p = path(rest)
             os.makedirs(os.path.dirname(p) or ".", exist_ok=True)

@@ -4796,6 +4796,78 @@ def a_sealed_google_seat_has_no_credentials_to_push_with_whatever_it_executes():
 
 
 @test
+def a_sealed_google_seat_cannot_use_host_services_or_the_repositorys_own_credentials():
+    """A read-only mount is not enough for a seat that keeps the network: (1) a host daemon's unix socket (the docker
+    socket) is reachable through it and would write on the seat's behalf; (2) a clone's own .git/config (and
+    FETCH_HEAD) can embed push credentials; (3) with the host's process table visible, /proc/1/root is the host's
+    writable root. Under the real sandbox the socket is an empty file, git sees a sanitized config, the host's
+    pid 1 is not visible. An unsealed google seat (the control) reaches all three. The operator's files are
+    not changed."""
+    import socket
+    import threading
+    reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+    assert dsp.bwrap_usable(overlay=True), "bubblewrap is required for sealed agy seats"
+    real_git = shutil.which("git")
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        inc = E.tmp / "included-secret"
+        inc.write_text("[credential]\n\thelper = store\n[x]\n\ty = SECRET-inc\n")
+        for k, v in (("remote.origin.url", "https://user:SECRET-url@github.com/o/r.git"),
+                     ("http.extraheader", "AUTHORIZATION: basic SECRET-hdr"),
+                     ("url.https://SECRET-tok@github.com/.insteadOf", "gh:"),
+                     ("include.path", str(inc))):
+            subprocess.run([real_git, "-C", str(repo), "config", k, v], check=True)
+        (repo / ".git" / "FETCH_HEAD").write_text("abc\t\tbranch 'main' of https://user:SECRET-fh@github.com/o/r\n")
+        config_before = (repo / ".git" / "config").read_text()
+        # the host service: a unix socket where a docker socket would sit, answering "pong"
+        sock_path = E.tmp / "docker.sock"
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    conn.recv(16)
+                    conn.sendall(b"pong")
+                    conn.close()
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            def probe(role, out, **kw):
+                target = E.tmp / ("escape-" + out + ".txt")
+                res = dsp.run_dispatch(brief=f"FAKE: probe-host {repo} {real_git} {sock_path} {target}\n", role=role, cwd=repo,
+                                       out_dir=E.tmp / out, timeout=60, reg=reg, **kw)
+                assert res.outcome == "ok", res.as_row()
+                return res.final_text, target
+            ctl, ctl_target = probe("implementer", "ctl", model="gemini-4-neon", effort="medium")
+            assert "REPO .git/config: SECRET" in ctl and "GITLIST rc=0 SECRET" in ctl and "SECRET-url" in (repo / ".git/config").read_text()
+            assert "REPO .git/FETCH_HEAD: SECRET" in ctl and "SOCKET connected pong" in ctl and "PROC1 wrote" in ctl, ctl
+            assert ctl_target.exists()
+            txt, target = probe("reviewer-b", "sealed")
+            assert "REPO .git/config: clean" in txt and "REPO .git/FETCH_HEAD: clean" in txt and "GITLIST rc=0 clean" in txt, txt
+            assert "REMOTE https://github.com/o/r.git" in txt, txt  # git still reads the repository
+            assert "SOCKET refused" in txt and "pong" not in txt, txt
+            assert "PROC1 refused" in txt and not target.exists(), txt
+            assert (repo / ".git" / "config").read_text() == config_before  # the operator's file is untouched
+            assert "SECRET" not in (E.tmp / "sealed" / "sanitized-git" / "config.0").read_text()
+        finally:
+            srv.close()
+        # the pieces: the sanitizer, the socket walk, the pid namespace flag (agy only), nothing for the other CLIs
+        san = dsp.sanitize_git_config(config_before)
+        assert "SECRET" not in san and "[core]" in san and "github.com/o/r.git" in san, san
+        assert "SECRET-inc" not in san and "[include]" not in san and "[credential]" not in san, san
+        assert str(sock_path) in dsp.find_unix_sockets([(str(E.tmp), 1)])
+        assert "--unshare-pid" in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy", sealed=True)
+        assert "--unshare-pid" in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy")
+        assert "--unshare-pid" not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="claude")
+        assert str(sock_path) not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy")  # an unsealed arm is not sealed
+        assert str(sock_path) in dsp.service_socket_hides(E.tmp / "home")
+
+
+@test
 def engine_review_path_captures_a_sealed_google_reviewers_verdict():
     """The engine's own review path (Engine._run_review) with a sealed agy reviewer on the fake worker: the
     reviewer cannot write its record (its only writable path is its scratch directory), so the engine must

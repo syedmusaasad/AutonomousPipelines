@@ -1,6 +1,7 @@
 {
- "min_tests": 328,
+ "min_tests": 329,
  "required": [
+  "a_sealed_google_seat_cannot_use_host_services_or_the_repositorys_own_credentials",
   "a_sealed_google_seat_has_no_credentials_to_push_with_whatever_it_executes",
   "a_tool_violation_leaves_what_concurrent_workers_wrote_to_the_working_directory_untouched",
   "a_tool_violation_stops_the_run_in_a_phase_a_lane_a_quick_a_trial_arm_and_a_reviewer",

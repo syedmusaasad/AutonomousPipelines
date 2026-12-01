@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -222,7 +223,7 @@ BWRAP_STATE = {"claude": (CLAUDE_WRITABLE_HOME, ".claude", CLAUDE_READ_ONLY_IN_S
 
 
 def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: str = "claude",
-               sealed: bool = False) -> list:
+               sealed: bool = False, config_dir: Path = None) -> list:
     """Wrap a worker's argv in a bubblewrap mount namespace: the whole filesystem is read-only except
     the worker's cwd, its private TMPDIR, and the CLI's own state under the home directory (never
     its agents, settings or hooks). The Bash and git denies are string patterns an interpreter walks
@@ -235,11 +236,19 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
     /tmp is left as it is (read-only) so the seat can still read what lives there. An unsealed agy
     trial arm gets the same overlay for its state directory, and the files agy would load as
     configuration (hooks.json, mcp_config.json, plugins, skills, settings.json) are read-only whether
-    or not they exist (an empty read-only placeholder stands in for a missing one)."""
+    or not they exist (an empty read-only placeholder stands in for a missing one). A google seat (agy)
+    also gets its own pid namespace: with the host's process table visible, /proc/1/root is the host's
+    root directory, writable for root, and walks around every read-only mount. A sealed google seat
+    keeps the network, so it additionally cannot reach what a host daemon would do on its behalf (every
+    unix socket under /run, /tmp and the home directory is hidden: the docker socket first) or read the
+    credentials a repository carries (config_dir: where the sanitized copies of the repository's git
+    config are written; see repo_config_hides)."""
     home = Path(home or os.path.expanduser("~"))
     cwd, tmp_dir = Path(cwd).resolve(), Path(tmp_dir).resolve()
     state_names, state_root, state_ro = BWRAP_STATE[cli]
     out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent", "--new-session"]
+    if cli == "agy":
+        out.insert(out.index("--die-with-parent"), "--unshare-pid")
     found = shutil.which(argv[0])
     exe = Path(found).resolve() if found else Path(argv[0])
     under_tmp = lambda p: str(p) == "/tmp" or str(p).startswith("/tmp/")
@@ -285,6 +294,9 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
                     out += ["--tmpfs", str(p), "--remount-ro", str(p)]
     if sealed and cli == "agy":
         out += credential_hides(home)
+        out += service_socket_hides(home, skip=[tmp_dir])
+        if config_dir is not None:
+            out += repo_config_hides(cwd, config_dir)
     return out + ["--"] + list(argv)
 
 
@@ -326,6 +338,153 @@ def credential_hides(home: Path, environ: dict = None) -> list:
             out += ["--tmpfs", str(t), "--remount-ro", str(t)]
         else:
             out += ["--ro-bind", "/dev/null", str(t)]
+    return out
+
+
+# Unix sockets are reachable through a read-only mount, and a host daemon (docker, containerd, podman,
+# systemd, dbus) does what it is asked for as root: a sealed seat would write the repository by asking the
+# docker daemon to. Every socket under these roots is replaced by an empty read-only file. Abstract
+# sockets and TCP services on localhost stay reachable (the seat needs the network): a recorded limit.
+SOCKET_ROOTS = (("/run", 4), ("/var/run", 4), ("/tmp", 4), ("/var/tmp", 4), ("/dev/shm", 3))
+SOCKET_HOME_DEPTH = 4
+SOCKET_WALK_CAP = 40000
+SOCKET_WALK_SKIP = {"proc", "sys", "node_modules"}
+
+
+def find_unix_sockets(roots, cap: int = SOCKET_WALK_CAP) -> list:
+    """Paths of the unix sockets under `roots` ((path, max depth) pairs); symlinks are not followed, a
+    symlink to a socket is reported too. Bounded by `cap` directory entries."""
+    found, seen_dirs, budget = [], set(), [cap]
+
+    def walk(d: str, depth: int):
+        if depth < 0 or budget[0] <= 0:
+            return
+        try:
+            real = os.path.realpath(d)
+            if real in seen_dirs:
+                return
+            seen_dirs.add(real)
+            with os.scandir(d) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for e in entries:
+            budget[0] -= 1
+            try:
+                if e.is_symlink():
+                    if stat.S_ISSOCK(os.stat(e.path).st_mode):
+                        found.append(e.path)
+                elif e.is_dir(follow_symlinks=False):
+                    if e.name not in SOCKET_WALK_SKIP:
+                        walk(e.path, depth - 1)
+                elif stat.S_ISSOCK(e.stat(follow_symlinks=False).st_mode):
+                    found.append(e.path)
+            except OSError:
+                continue
+
+    for root, depth in roots:
+        walk(str(root), depth)
+    return found
+
+
+def service_socket_hides(home: Path, skip=()) -> list:
+    """bwrap arguments hiding every unix socket under SOCKET_ROOTS and the home directory (except below
+    the `skip` directories, the seat's own scratch area) behind an empty read-only /dev/null. A
+    symlinked socket path is hidden together with its target."""
+    skip = [str(Path(x).resolve()) for x in skip]
+    out, done = [], set()
+    for sock in find_unix_sockets(list(SOCKET_ROOTS) + [(str(home), SOCKET_HOME_DEPTH)]):
+        for path in sorted({sock, os.path.realpath(sock)}):
+            if path in done or any(path == k or path.startswith(k + os.sep) for k in skip):
+                continue
+            done.add(path)
+            out += ["--ro-bind", "/dev/null", path]
+    return out
+
+
+_CONFIG_SECTION = re.compile(r'^\s*\[\s*([^\s\]"]+)(\s+"(?:[^"\\]|\\.)*")?\s*\](.*)$')
+_CONFIG_DROP_SECTIONS = {"credential", "include", "includeif"}
+_CONFIG_DROP_KEYS = re.compile(r"extraheader|sshcommand|askpass|password|token|secret|helper|cookie|credential|"
+                               r"proxyauth|sslkey|sslcert|signingkey", re.I)
+_URL_USERINFO = re.compile(r"(?<=://)[^/@\s\"']+@")
+
+
+def sanitize_git_config(text: str) -> str:
+    """A git config with the credentials removed: whole [credential], [include] and [includeIf] sections;
+    every key naming a header, ssh command, askpass, password, token, secret, helper, cookie or key file;
+    and the user:password@ part of every URL (remote.*.url, url.*.insteadOf, http.proxy, a section name).
+    What is left is enough for git to read the repository (remotes, branches, core settings)."""
+    lines = text.split("\n")
+    out, i, drop = [], 0, False
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        while line.endswith("\\") and i < len(lines):  # a continued value is one logical line
+            line += "\n" + lines[i]
+            i += 1
+        m = _CONFIG_SECTION.match(line)
+        if m:
+            drop = m.group(1).lower() in _CONFIG_DROP_SECTIONS
+            if drop:
+                continue
+            rest = m.group(3).strip()
+            line = line[:len(line) - len(m.group(3))]
+            if rest and not rest.startswith(("#", ";")) and not _CONFIG_DROP_KEYS.search(rest.split("=")[0]):
+                line += "\n\t" + rest  # `[a] key = v` on one line
+        elif drop:
+            continue
+        elif line.strip() and not line.lstrip().startswith(("#", ";")) \
+                and _CONFIG_DROP_KEYS.search(line.split("=", 1)[0]):
+            continue
+        out.append(_URL_USERINFO.sub("", line))
+    return "\n".join(out)
+
+
+def _git_dirs(cwd: Path) -> tuple:
+    """(git dir, common dir) of the repository containing cwd, or (None, None)."""
+    git = shutil.which("git")
+    if not git:
+        return None, None
+    try:
+        r = subprocess.run([git, "-C", str(cwd), "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    lines = r.stdout.split("\n")
+    if r.returncode != 0 or len(lines) < 2:
+        return None, None
+    gd, cd = Path(lines[0]), Path(lines[1])
+    cd = cd if cd.is_absolute() else Path(cwd) / cd
+    return gd.resolve(), cd.resolve()
+
+
+def repo_config_hides(cwd: Path, dest: Path) -> list:
+    """bwrap arguments for the git configuration of the repository around cwd (its git dir, its common dir
+    when a linked worktree, and their submodule configs): each config file is replaced, inside the sandbox,
+    by a sanitized copy (sanitize_git_config) written under `dest`, which the seat cannot write; FETCH_HEAD,
+    which records the URL a fetch used, is emptied. The operator's files are not touched."""
+    gd, cd = _git_dirs(cwd)
+    if gd is None:
+        return []
+    dirs = list(dict.fromkeys([gd, cd]))
+    targets = []
+    for d in dirs:
+        targets += [d / "config", d / "config.worktree"]
+        if (d / "modules").is_dir():
+            targets += sorted((d / "modules").glob("**/config"))
+    out = []
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for n, t in enumerate(dict.fromkeys(targets)):
+        if not t.is_file():
+            continue
+        copy = dest / f"config.{n}"
+        copy.write_text(sanitize_git_config(t.read_text(errors="replace")))
+        out += ["--ro-bind", str(copy.resolve()), str(t)]
+    for d in dirs:
+        if (d / "FETCH_HEAD").is_file():
+            out += ["--ro-bind", "/dev/null", str(d / "FETCH_HEAD")]
     return out
 
 
@@ -638,7 +797,8 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         tmp_dir = out_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         full_env["TMPDIR"] = str(tmp_dir.resolve())
-        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed)  # (agy: state in an overlay)
+        argv = bwrap_argv(argv, cwd=cwd, tmp_dir=tmp_dir, cli=cli, sealed=agy_sealed,
+                          config_dir=out_dir / "sanitized-git" if agy_sealed else None)  # (agy: state in an overlay)
         # (a sealed agy seat also gets no credentials: bwrap_argv hides the stores, scrub_credential_env the variables)
     if agy_sealed and not trial:
         # A sealed google seat cannot write the local repository (read-only mounts), but `git push` of an

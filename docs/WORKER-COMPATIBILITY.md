@@ -164,9 +164,21 @@ Checked against the installed binary (`agy --help`, `agy models`):
   are removed from its environment, and git is told to read no global or system config and to use no credential
   helper (`dispatch.scrub_credential_env`). What agy signs in with (`~/.gemini/antigravity-cli`) is left alone.
   The git shim first on PATH (read-only subcommands only, push refused whatever `-C` or
-  `--git-dir` says) and the deny rule `command(git push)` remain as a second layer. Not changed here: the sealed
-  Claude and Codex reviewer paths keep their own rules; a remote URL with a token embedded in a repository's
-  own `.git/config` is not hidden (the config is part of the read-only repository);
+  `--git-dir` says) and the deny rule `command(git push)` remain as a second layer. Three more holes of a
+  read-only mount that keeps the network are closed for a sealed google seat: (1) every unix socket under
+  `/run`, `/var/run`, `/tmp`, `/var/tmp`, `/dev/shm` and the home directory is replaced by an empty read-only
+  file (`dispatch.service_socket_hides`), because a host daemon (the docker socket first) writes on the
+  caller's behalf as root whatever the mounts say; (2) the repository's own `.git/config` (and `config.worktree`,
+  the common dir's and submodules' configs) is replaced inside the sandbox by a sanitized copy without
+  credential, include and includeIf sections, header, askpass, password, token and helper keys, and without the
+  `user:password@` part of any URL (`dispatch.sanitize_git_config`, `repo_config_hides`), and `FETCH_HEAD` is
+  emptied; the operator's files are not touched; (3) agy runs in its own pid namespace (`--unshare-pid`, also
+  for a trial arm): with the host's process table visible, `/proc/1/root` is the host's writable root
+  directory and walks around every read-only mount. Recorded limits: abstract unix sockets and TCP services on
+  localhost (a docker daemon listening on TCP) stay reachable because the seat needs the network; a socket
+  deeper than the walk depth (4) or beyond its entry cap is not hidden; credentials in other repositories or
+  files elsewhere on the host that the seat can read are not hidden. Not changed here: the sealed
+  Claude and Codex reviewer paths keep their own rules;
   a trial arm's is writable and sits below the repository, with the git shim and
   `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
   dispatch fails closed. Reads, network and the process table are untouched, so the
