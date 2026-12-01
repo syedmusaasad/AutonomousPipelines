@@ -5,7 +5,7 @@ Loop:
   2. Derive state from the journal (resume is idempotent: done phases stay done).
   3. Start every phase whose AFTER deps are done, up to the concurrency ceiling.
   4. Each phase runs in a thread: dispatch -> EXIT (engine-run) -> SURFACE ->
-     REVIEW (two sealed reviewers, Claude Code and Codex; either can block). Any failing
+     REVIEW (two sealed reviewers, Claude Code and agy; either can block). Any failing
      step feeds the next attempt with the failure text.
   5. Gate phases dispatch nothing; the engine waits for the operator's sentinel.
   6. Deliberate stops (burned attempts, failed gate, blocking review, config
@@ -139,8 +139,6 @@ class Engine:
 
     def _check_config(self, plan):
         drift = roles_mod.drift(reg=self.reg)
-        if os.environ.get("PIPELINE_WORKER_BIN") is None:
-            drift += roles_mod.codex_rules_drift()
         if drift and os.environ.get("PIPELINE_WORKER_BIN") is None:
             raise DeliberateStop("config_mismatch", f"generated agent files drifted: {drift}; run `pipeline render-agents`")
         try:
@@ -668,7 +666,7 @@ def command_stem(cmd):
 
 
 def ran_commands(transcript_path):
-    """Shell commands the worker actually ran (Claude Bash tool, Codex command items)."""
+    """Shell commands the worker actually ran (Claude Bash tool, agy run_command steps)."""
     return dsp.parse_transcript(Path(transcript_path))["commands"]
 
 

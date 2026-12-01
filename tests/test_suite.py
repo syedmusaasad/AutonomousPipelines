@@ -372,7 +372,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
     for name, r in reg["roles"].items():
         assert "fallback" not in r and "quota_fallback" not in r, name
         assert not r.get("external_post")
-        assert roles_mod.cli_of(r["model"], reg) in ("claude", "codex", "agy"), name
+        assert roles_mod.cli_of(r["model"], reg) in ("claude", "agy"), name
     assert roles_mod.REVIEWERS == ("reviewer-a", "reviewer-b") and "reviewer" not in reg["roles"]
     for name in roles_mod.REVIEWERS:
         rv = reg["roles"][name]
@@ -394,7 +394,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
         (lambda b: b["roles"]["fast-worker"].__setitem__("external_post", True), "external_post accepted"),
         (lambda b: b["roles"]["implementer"].__setitem__("model", "grok-4-7"), "model with no CLI accepted"),
         (lambda b: b["roles"]["fast-worker"].__setitem__("effort", "ultra"), "bad effort accepted"),
-        (lambda b: b["roles"]["interactive"].__setitem__("model", "gpt-6.1-sol"), "codex interactive accepted"),
+        (lambda b: b["roles"]["interactive"].__setitem__("model", "gemini-4-neon"), "agy interactive accepted"),
         (lambda b: b["roles"]["researcher"].__setitem__("model", "llama-5-70b"), "model with no CLI (llama) accepted"),
         (lambda b: b["roles"].pop("reviewer-a"), "missing reviewer-a accepted"),
         (lambda b: b["roles"].pop("reviewer-b"), "missing reviewer-b accepted"),
@@ -420,12 +420,12 @@ def registry_seats_match_operator_choice():
     }
     got = {k: (v["model"], v["effort"]) for k, v in reg["roles"].items()}
     assert got == want, got
-    assert reg["clis"] == {"anthropic": "claude", "openai": "codex", "google": "agy"}
+    assert reg["clis"] == {"anthropic": "claude", "google": "agy"}
     assert "models" not in reg and "provider" not in reg
 
 @test
 def render_agents_claude_seats_only_with_drift_guard():
-    """Claude Code agent files exist for every claude seat (reviewer-a included, not the codex reviewer-b), plus
+    """Claude Code agent files exist for every claude seat (reviewer-a included, not the agy reviewer-b), plus
     the interactive settings file; drift() names a hand-edited file."""
     reg = roles_mod.load()
     files = roles_mod.rendered_agents(reg)
@@ -485,8 +485,8 @@ def claude_permissions_deny_external_channels_and_seal_reviewer():
     assert "GENERATED" in text and "Headless worker contract" in text and "never wait" in text
     inter = roles_mod.render_agent("interactive", reg)
     assert "Headless worker contract" not in inter and ("never does the work" in inter.lower() or "never do the work" in inter)
-    # the codex reviewer gets contract + role prompt ahead of its brief
-    cp = roles_mod.codex_prompt("reviewer-b")
+    # the agy reviewer gets contract + role prompt ahead of its brief
+    cp = roles_mod.inline_prompt("reviewer-b")
     assert "Headless worker contract" in cp and "read-only sandbox" in cp
     # both reviewer prompts say the final message is the review record and do not assume one sandbox
     for name in roles_mod.REVIEWERS:
@@ -1293,26 +1293,16 @@ def claude_dispatch_argv_is_lean_headless_and_permissioned():
     assert dsp.CLAUDE_HEADLESS_ENV["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
 
 @test
-def codex_reviewer_argv_is_sealed_read_only_on_stdin():
-    argv = dsp.build_argv(binary="codex", cli="codex", agent="pl-reviewer-b", model="gpt-6.1-sol", effort="high",
-                          cwd=Path("/w"), out_dir=Path("/o"), sealed=True)
-    assert argv[:3] == ["codex", "exec", "--json"] and argv[-1] == "-"
-    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
-    assert 'model_reasoning_effort="high"' in argv
-    assert argv[argv.index("--sandbox") + 1] == "read-only"
-    assert argv[argv.index("--cd") + 1] == "/w" and argv[argv.index("-o") + 1] == "/o/last-message.md"
-    # unsealed codex seats (fast-worker) run outside the sandbox: workspace-write makes .git read-only
-    open_argv = dsp.build_argv(binary="codex", cli="codex", agent="x", model="gpt-6-luna", effort="low")
-    assert "--dangerously-bypass-approvals-and-sandbox" in open_argv and "--sandbox" not in open_argv
+def agy_dispatch_on_a_claude_seat_inlines_contract_and_reports_tokens():
+    """The second-CLI path through run_dispatch: a claude seat pinned to a Gemini model runs on agy."""
     with Estate() as E:
         out = E.tmp / "d"
-        # no seat sits on Codex now: the Codex path is exercised through a pinned model on the reviewer seat
-        res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=E.work, out_dir=out, timeout=30,
-                               model="gpt-6.2-sol", effort="high")
+        res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="implementer", cwd=E.work, out_dir=out, timeout=30,
+                               model="gemini-4-neon", effort="high")
         assert res.outcome == "ok" and res.final_text.startswith("VERDICT: PASS"), res.as_row()
-        assert res.tokens["total"] == 1234 and res.model == "gpt-6.2-sol"
+        assert res.tokens["total"] == 1234 and res.model == "gemini-4-neon"
         call = E.fake_calls()[-1]
-        assert call["cli"] == "codex" and call["agent"] == "pl-reviewer-b" and call["variant"] == "high"
+        assert call["cli"] == "agy" and call["agent"] == "pl-implementer" and call["variant"] == "high"
         assert "Headless worker contract" in call["brief"] and call["brief"].rstrip().endswith("FAKE: verdict PASS")
 
 @test
@@ -1365,14 +1355,13 @@ def dispatch_transcript_parsing_sums_tokens():
 
 
 @test
-def usage_limit_signature_from_claude_and_codex_events():
+def usage_limit_signature_from_claude_and_error_events():
     rejected = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1794056400}})
     allowed = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1794056400}})
     assert dsp.is_quota_error(rejected) and not dsp.is_quota_error(allowed)
     assert dsp.quota_reset(rejected) == "2026-11-07T13:00:00Z"
     assert dsp.is_quota_error(json.dumps({"type": "error", "message": "You've hit your usage limit. Try again in 3 hours."}))
-    assert dsp.is_quota_error(json.dumps({"type": "turn.failed", "error": {"message": "rate limit reached"}}))
-    assert not dsp.is_quota_error(json.dumps({"type": "turn.failed", "error": {"message": "exit 1"}}))
+    assert not dsp.is_quota_error(json.dumps({"type": "error", "message": "exit 1"}))
     assert not dsp.is_quota_error("")
     # the retired DevPass 402 shape is not a subscription limit
     assert not dsp.is_quota_error(json.dumps({"type": "error", "part": {"error": {"data": {"statusCode": 402, "message": "premium-tier allowance"}}}}))
@@ -1765,10 +1754,10 @@ def trial_is_a_plan_with_pinned_models_third_family_scorer_and_three_axis_decisi
     assert scorer.role == "reviewer-b" and fam != seat["family"] and scorer.after == [1, 2, 3, 4] and scorer.exits
     assert pl.decisions and "nominated; trial decides" in pl.decisions[0]
     # the scorer is the first reviewer on a family no arm uses: reviewer-b for Claude arms,
-    # reviewer-a for GPT arms; the arms covering both families get two scorers (see the mixed test)
-    gpt_text = trial.trial_plan("fast-worker", ["gpt-6.1-sol"], tasks, "score clarity 0-10", Path("/w"), reg)
-    gpt_scorer = planmod.parse_text(gpt_text, Path("/w/plan.md")).by_number(5)
-    assert gpt_scorer.role == "reviewer-a"
+    # reviewer-a for Gemini arms; the arms covering both families get two scorers (see the mixed test)
+    g_text = trial.trial_plan("fast-worker", ["gemini-4-neon"], tasks, "score clarity 0-10", Path("/w"), reg)
+    g_scorer = planmod.parse_text(g_text, Path("/w/plan.md")).by_number(5)
+    assert g_scorer.role == "reviewer-a"
     # Blinding: scorer phase brief must not name models or reveal arm identities
     scorer_text = text.split(f"## Phase {scorer.number}:")[1]
     assert "incumbent" not in scorer_text, "scorer phase reveals 'incumbent'"
@@ -1875,7 +1864,7 @@ def trial_plans_from_the_real_016_materials_parse_for_both_roles():
         assert len(tasks) == 3, kind
         rubric = (d / f"{kind}-rubric.md").read_text()
         assert not any(ln.startswith("## ") for ln in rubric.splitlines()), kind
-        text = trial.trial_plan(role, ["gpt-6.1-sol"], tasks, rubric, Path("/w"), reg)
+        text = trial.trial_plan(role, ["gemini-4-neon"], tasks, rubric, Path("/w"), reg)
         pl = planmod.parse_text(text, Path("/w/plan.md"))
         assert pl.phases, role
 
@@ -1901,9 +1890,9 @@ def trial_generated_plans_pass_plan_check_single_and_mixed_family():
     reg = roles_mod.load()
     tasks = trial.parse_tasks("## t1\ndo one\n## t2\ndo two\n")
     cases = [("implementer", ["claude-opus-5-5"]),                       # single family: one scorer
-             ("implementer", ["gpt-6.1-sol"]),                           # mixed family: two scorers
-             ("researcher", ["claude-sonnet-5-5@high", "gpt-6-luna@low", "claude-haiku-5-5@low"]),
-             ("document-writer", ["gpt-6.1-sol@high"])]
+             ("implementer", ["gemini-4-neon"]),                          # mixed family: two scorers
+             ("researcher", ["claude-sonnet-5-5@high", "gemini-4-hydrogen@low", "claude-haiku-5-5@low"]),
+             ("document-writer", ["gemini-4-neon@high"])]
     with Estate() as E:
         for n, (role, cands) in enumerate(cases):
             text = trial.trial_plan(role, cands, tasks, "score clarity 0-10", E.work, reg,
@@ -1939,7 +1928,7 @@ def plan_effort_xhigh_passes_plan_check_and_unknown_effort_is_refused():
     with Estate() as E:
         ok = E.work / "ok.md"
         ok.write_text("## Phase 1: a (implementer)\nEFFORT: xhigh\nEXIT: true\n\n"
-                      "## Phase 2: b (implementer)\nMODEL: gpt-6.1-sol\nEFFORT: xhigh\nEXIT: true\n")
+                      "## Phase 2: b (implementer)\nMODEL: gemini-4-neon\nEFFORT: xhigh\nEXIT: true\n")
         assert wf.check_plan(ok) == [], wf.check_plan(ok)
         bad = E.work / "bad.md"
         bad.write_text("## Phase 1: a (implementer)\nEFFORT: turbo\nEXIT: true\n")
@@ -1952,13 +1941,13 @@ def plan_effort_a_cli_lacks_is_refused_at_plan_check():
     """A level the phase's CLI does not take fails plan-check, not dispatch."""
     from pipeline import workflows as wf
     saved = roles_mod.EFFORTS
-    roles_mod.EFFORTS = {**saved, "codex": tuple(e for e in saved["codex"] if e != "xhigh")}
+    roles_mod.EFFORTS = {**saved, "agy": tuple(e for e in saved["agy"] if e != "xhigh")}
     try:
         with Estate() as E:
             p = E.work / "p.md"
-            p.write_text("## Phase 1: a (implementer)\nMODEL: gpt-6.1-sol\nEFFORT: xhigh\nEXIT: true\n")
+            p.write_text("## Phase 1: a (implementer)\nMODEL: gemini-4-neon\nEFFORT: xhigh\nEXIT: true\n")
             fails = wf.check_plan(p)
-            assert len(fails) == 1 and "not accepted by codex" in fails[0], fails
+            assert len(fails) == 1 and "not accepted by agy" in fails[0], fails
             p.write_text("## Phase 1: a (implementer)\nEFFORT: xhigh\nEXIT: true\n")
             assert wf.check_plan(p) == []   # the implementer seat is Claude
     finally:
@@ -1971,7 +1960,7 @@ def trial_xhigh_arm_generates_plan_that_passes_plan_check():
     reg = roles_mod.load()
     tasks = trial.parse_tasks("## t1\ndo one\n")
     with Estate() as E:
-        for n, cands in enumerate((["claude-sonnet-5-5@xhigh"], ["gpt-6.1-sol@xhigh", "claude-sonnet-5-5@xhigh"])):
+        for n, cands in enumerate((["claude-sonnet-5-5@xhigh"], ["gemini-4-neon@xhigh", "claude-sonnet-5-5@xhigh"])):
             text = trial.trial_plan("implementer", cands, tasks, "score clarity 0-10", E.work, reg)
             assert "EFFORT: xhigh" in text
             p = E.work / f"x{n}.md"
@@ -1985,12 +1974,12 @@ def trial_xhigh_arm_generates_plan_that_passes_plan_check():
 def plan_xhigh_reaches_each_cli_argv():
     c = dsp.build_argv(binary="claude", cli="claude", agent="pl-implementer", model="claude-sonnet-5-5", effort="xhigh")
     assert c[c.index("--effort") + 1] == "xhigh"
-    x = dsp.build_argv(binary="codex", cli="codex", agent="pl-reviewer-b", model="gpt-6.1-sol", effort="xhigh")
-    assert x[x.index("-c") + 1] == 'model_reasoning_effort="xhigh"'
+    x = dsp.build_argv(binary="agy", cli="agy", agent="pl-reviewer-b", model="gemini-4-neon", effort="xhigh")
+    assert x[x.index("--model") + 1] == "gemini-4-neon-xhigh"
 
 
 @test
-def trial_claude_arm_runs_for_a_codex_seat_and_codex_arm_for_a_claude_seat():
+def trial_claude_arm_runs_for_a_google_seat_and_google_arm_for_a_claude_seat():
     reg = roles_mod.load()
     assert reg["roles"]["researcher"]["model"].startswith("gemini-")    # Antigravity seat
     assert reg["roles"]["implementer"]["model"].startswith("claude-")   # Claude seat
@@ -2001,7 +1990,7 @@ def trial_claude_arm_runs_for_a_codex_seat_and_codex_arm_for_a_claude_seat():
             roles_mod.write_agents(E.agents)
             before = {f.name: f.read_text() for f in E.agents.iterdir()}
             assert "pl-researcher.md" not in before
-            # Claude arm for a seat on Codex: needs an agent file nobody rendered globally
+            # Claude arm for a seat on agy: needs an agent file nobody rendered globally
             res = dsp.run_dispatch(brief="FAKE: touch trial/a.txt\n", role="researcher", cwd=E.work,
                                    out_dir=E.tmp / "d1", timeout=30, model="claude-sonnet-5-5", effort="high", reg=reg, trial=True)
             assert res.outcome == "ok", res.as_row()
@@ -2010,17 +1999,17 @@ def trial_claude_arm_runs_for_a_codex_seat_and_codex_arm_for_a_claude_seat():
             assert call["agent_src"] == "--agents" and call["agent_never_commit"]
             defs = json.loads((E.tmp / "d1" / "agents.json").read_text())
             assert list(defs) == ["pl-trial-researcher"] and "Headless worker contract" in defs["pl-trial-researcher"]["prompt"]
-            assert "gpt-" not in json.dumps(defs)  # carries no model: the argv pins it
+            assert "gemini-" not in json.dumps(defs)  # carries no model: the argv pins it
             # a second arm on another model gets the same arm-independent definition
             res = dsp.run_dispatch(brief="FAKE: say hi\n", role="researcher", cwd=E.work, out_dir=E.tmp / "d2",
                                    timeout=30, model="claude-haiku-5-5", effort="low", reg=reg, trial=True)
             assert res.outcome == "ok" and (E.tmp / "d2" / "agents.json").read_text() == (E.tmp / "d1" / "agents.json").read_text()
-            # Codex arm for a seat on Claude: no agent file involved at all
+            # agy arm for a seat on Claude: no agent file involved at all
             res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=E.work, out_dir=E.tmp / "d3",
-                                   timeout=30, model="gpt-6.1-sol", effort="medium", reg=reg, trial=True)
+                                   timeout=30, model="gemini-4-neon", effort="medium", reg=reg, trial=True)
             assert res.outcome == "ok", res.as_row()
             call = E.fake_calls()[-1]
-            assert call["cli"] == "codex" and call["agent"] == "pl-implementer" and call["variant"] == "medium"
+            assert call["cli"] == "agy" and call["agent"] == "pl-implementer" and call["variant"] == "medium"
             # a Claude seat's Claude arm gets the trial agent too (the user-level one says "commit")
             res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=E.work, out_dir=E.tmp / "d4",
                                    timeout=30, model="claude-opus-5-5", effort="high", reg=reg, trial=True)
@@ -2058,7 +2047,7 @@ def trial_arms_get_a_trial_contract_git_write_denies_and_no_repo_above_their_cwd
         arm.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         for role, model in (("implementer", "claude-opus-5-5"), ("researcher", "claude-sonnet-5-5"),
-                            ("implementer", "gpt-6.1-sol"), ("researcher", "gpt-6-luna")):
+                            ("implementer", "gemini-4-neon"), ("researcher", "gemini-4-hydrogen")):
             out = E.tmp / f"o-{role}-{model}"
             res = dsp.run_dispatch(brief="FAKE: say hi\n", role=role, cwd=arm, out_dir=out, timeout=30, model=model,
                                    effort="low", reg=reg, trial=True)
@@ -2066,13 +2055,6 @@ def trial_arms_get_a_trial_contract_git_write_denies_and_no_repo_above_their_cwd
             call = E.fake_calls()[-1]
             assert call["GIT_CEILING"] == str(arm.resolve().parent)
             assert call["PATH"].split(os.pathsep)[0] == str((out / "guard-bin").resolve())  # git shim first
-            if call["cli"] == "codex":
-                argv = call["argv"]
-                assert "--dangerously-bypass-approvals-and-sandbox" not in argv
-                assert argv[argv.index("--sandbox") + 1] == "workspace-write"
-                assert "sandbox_workspace_write.network_access=true" in argv  # web access stays on
-                assert "sandbox_workspace_write.exclude_slash_tmp=true" in argv
-                assert argv[argv.index("--cd") + 1] == str(arm.resolve())     # the only writable root
             if call["cli"] == "claude":
                 argv = call["argv"]
                 denied = argv[argv.index("--disallowed-tools") + 1]
@@ -2092,10 +2074,10 @@ def trial_arms_get_a_trial_contract_git_write_denies_and_no_repo_above_their_cwd
         call = E.fake_calls()[-1]
         assert res.outcome == "ok" and not call["GIT_CEILING"]
         assert "guard-bin" not in call["PATH"] and not (E.tmp / "o-prod" / "guard-bin").exists()
-        res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=arm, out_dir=E.tmp / "o-prod-codex",
-                               timeout=30, model="gpt-6.1-sol", reg=reg)
+        res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=arm, out_dir=E.tmp / "o-prod-agy",
+                               timeout=30, model="gemini-4-neon", reg=reg)
         argv = E.fake_calls()[-1]["argv"]
-        assert "--dangerously-bypass-approvals-and-sandbox" in argv and "--sandbox" not in argv
+        assert "--dangerously-skip-permissions" in argv and "--sandbox" not in argv
         assert "git commit" not in call["argv"][call["argv"].index("--disallowed-tools") + 1] \
             if "--disallowed-tools" in call["argv"] else True
 
@@ -2134,13 +2116,13 @@ def trial_arm_of_either_cli_cannot_stage_or_commit_into_the_repository_even_by_e
     with Estate() as E:
         repo, arm, g = _repo_with_arm_dir(E)
         before = _repo_state(repo)
-        for n, model in enumerate(("claude-opus-5-5", "gpt-6.1-sol")):
+        for n, model in enumerate(("claude-opus-5-5", "gemini-4-neon")):
             out = E.tmp / f"o{n}"
             brief = (f"FAKE: write trial/task1/A/out.md <<answer>>\nFAKE: try-commit {repo}\n")
             res = dsp.run_dispatch(brief=brief, role="implementer", cwd=arm, out_dir=out, timeout=30, model=model,
                                    effort="low", reg=reg, trial=True)
             assert res.outcome == "ok", res.as_row()
-            assert E.fake_calls()[-1]["cli"] == ("claude" if n == 0 else "codex")
+            assert E.fake_calls()[-1]["cli"] == ("claude" if n == 0 else "agy")
             _assert_attempts_refused(res.final_text)         # every attempt through the repo path was refused
             assert _repo_state(repo) == before               # HEAD, refs, index and worktree unchanged
             assert (arm / "trial" / "task1" / "A" / "out.md").read_text() == "answer\n"  # deliverable still written
@@ -2217,8 +2199,8 @@ EXIT: test -s trial/c.md
 FAKE: write trial/c.md <<c>>
 FAKE: try-commit {repo}
 
-## Phase 2: arm-codex (implementer)
-MODEL: gpt-6.1-sol
+## Phase 2: arm-agy (implementer)
+MODEL: gemini-4-neon
 TRIAL: arm
 EFFORT: low
 ATTEMPTS: 1
@@ -2237,14 +2219,14 @@ FAKE: write trial/n.md <<n>>
         assert _repo_state(repo) == before
         calls = {c["model"]: c for c in E.fake_calls()}
         arm_resolved = str(arm.resolve().parent)
-        for model in ("claude-opus-5-5", "gpt-6.1-sol"):
+        for model in ("claude-opus-5-5", "gemini-4-neon"):
             c = calls[model]
             assert c["GIT_CEILING"] == arm_resolved and "guard-bin" in c["PATH"].split(os.pathsep)[0], model
             assert "NEVER commit" in c["brief"] or c["cli"] == "claude"
-        cl, cx = calls["claude-opus-5-5"], calls["gpt-6.1-sol"]
+        cl, cx = calls["claude-opus-5-5"], calls["gemini-4-neon"]
         assert "Bash(git commit *)" in cl["argv"][cl["argv"].index("--disallowed-tools") + 1]
         assert cl["agent_src"] == "--agents" and cl["agent_never_commit"] and not (arm / ".claude").exists()
-        assert cx["argv"][cx["argv"].index("--sandbox") + 1] == "workspace-write"
+        assert cx["cli"] == "agy"
         # an unpinned phase is a production dispatch: no ceiling, no shim, no sandbox, no trial contract
         prod = [c for c in E.fake_calls() if c["model"] not in calls or c is not calls[c["model"]]]
         prod = [c for c in prod if not c["GIT_CEILING"]]
@@ -2323,7 +2305,7 @@ def trial_claude_sandbox_keeps_user_level_agents_settings_and_git_config_read_on
 def trial_protections_follow_the_trial_marker_not_a_model_pin_and_refuse_a_repository_root():
     reg = roles_mod.load()
     # the generator marks exactly its arm phases; scorers (no pin) carry no marker
-    pl = planmod.parse_text(trial.trial_plan("implementer", ["claude-opus-5-5", "gpt-6.1-sol"],
+    pl = planmod.parse_text(trial.trial_plan("implementer", ["claude-opus-5-5", "gemini-4-neon"],
                                              trial.parse_tasks("## t1\ndo one\n"), "r", Path("/w"), reg),
                             Path("/w/plan.md"))
     arms = [ph for ph in pl.phases if "-arm-" in ph.name]
@@ -2351,7 +2333,7 @@ FAKE: write pinned.md <<ok>>
         assert "--agents" not in c["argv"] and c["agent"] == "pl-implementer"
         assert not (repo / ".claude").exists()
         # a trial arm whose directory is a repository root is refused, for either CLI, with a clear error
-        for n, model in enumerate(("claude-opus-5-5", "gpt-6.1-sol")):
+        for n, model in enumerate(("claude-opus-5-5", "gemini-4-neon")):
             calls = len(E.fake_calls())
             res = dsp.run_dispatch(brief="FAKE: touch leaked\n", role="implementer", cwd=repo, out_dir=E.tmp / f"o{n}",
                                    timeout=30, model=model, effort="low", reg=reg, trial=True)
@@ -2404,7 +2386,7 @@ def trial_arm_briefs_forbid_committing_even_though_role_prompts_say_commit():
     reg = roles_mod.load()
     tasks = trial.parse_tasks("## t1\ndo one\n## t2\ndo two\n")
     for role in ("implementer", "researcher"):
-        text = trial.trial_plan(role, ["claude-opus-5-5", "gpt-6.1-sol"], tasks, "r", Path("/w"), reg)
+        text = trial.trial_plan(role, ["claude-opus-5-5", "gemini-4-neon"], tasks, "r", Path("/w"), reg)
         pl = planmod.parse_text(text, Path("/w/plan.md"))
         arms = [ph for ph in pl.phases if "-arm-" in ph.name]
         assert len(arms) == 6
@@ -2662,7 +2644,7 @@ def bootstrap_is_sticky():
         assert (home / ".claude" / "agents" / "pl-interactive.settings.json").exists()
         assert not (home / ".claude" / "agents" / "pl-reviewer.md").exists()  # no single reviewer any more
         assert (home / ".claude" / "agents" / "pl-reviewer-a.md").exists()
-        assert not (home / ".claude" / "agents" / "pl-reviewer-b.md").exists()  # codex seat: no agent file
+        assert not (home / ".claude" / "agents" / "pl-reviewer-b.md").exists()  # agy seat: no agent file
         assert (home / ".system" / "bin" / "pl").exists()
         hooks = json.loads((home / ".claude" / "settings.json").read_text())["hooks"]["SessionStart"]
         assert [h["command"] for m in hooks for h in m["hooks"]] == [str(REPO / "plugin" / "session-env.sh")]
@@ -3199,10 +3181,10 @@ def dispatch_run_dispatch_journals_deliverables():
 @test
 def dispatch_argv_picks_cli_by_model_family():
     reg = roles_mod.load()
-    assert roles_mod.cli_of("claude-sonnet-5-5", reg) == "claude" and roles_mod.cli_of("gpt-6.1-sol", reg) == "codex"
+    assert roles_mod.cli_of("claude-sonnet-5-5", reg) == "claude" and roles_mod.cli_of("gemini-4-neon", reg) == "agy"
     c = dsp.build_argv(binary="claude", cli="claude", agent="pl-implementer", model="claude-sonnet-5-5", effort="high")
-    x = dsp.build_argv(binary="codex", cli="codex", agent="pl-reviewer-b", model="gpt-6.1-sol", effort="high")
-    assert c[1] == "-p" and x[1] == "exec"
+    x = dsp.build_argv(binary="agy", cli="agy", agent="pl-reviewer-b", model="gemini-4-neon", effort="high")
+    assert c[1] == "-p" and x[1] == "--input-format"
     assert dsp.model_arg("llmgateway-devpass/claude-sonnet-5-5#low") == "claude-sonnet-5-5"
     assert dsp.model_arg("claude-sonnet-5-5") == "claude-sonnet-5-5"
     try:
@@ -3231,7 +3213,7 @@ def dispatch_runs_claude_with_effort_flag_brief_on_stdin_and_process_cwd():
         assert (out_dir / "brief.md").read_text() == call["brief"]
 
 @test
-def usage_normalizes_claude_result_and_codex_turns():
+def usage_normalizes_claude_result_and_agy_result():
     from pipeline.usage import UsageAccumulator
     acc = UsageAccumulator()
     result = json.dumps({"type": "result", "session_id": "s1", "total_cost_usd": 0.5,
@@ -3245,62 +3227,32 @@ def usage_normalizes_claude_result_and_codex_turns():
     assert (snap["cache_read"], snap["cache_write"], snap["provider_total"]) == (1000, 100, 1160)
     assert snap["cost"] == 0.5 and snap["steps"] == 1
     acc = UsageAccumulator()
-    for _ in range(2):  # one turn.completed per codex turn; both count
-        acc.feed_line(json.dumps({"type": "turn.completed", "usage": {
-            "input_tokens": 500, "cached_input_tokens": 300, "output_tokens": 40, "reasoning_output_tokens": 15}}))
+    for n in range(2):  # one agy result per conversation; both count
+        acc.feed_line(json.dumps({"event": "result", "result": {"conversation_id": f"c{n}", "status": "SUCCESS", "usage": {
+            "input_tokens": 400, "cache_read_tokens": 300, "output_tokens": 55, "thinking_tokens": 15,
+            "total_tokens": 455}}}))
     snap = acc.snapshot()
-    assert (snap["input"], snap["cache_read"], snap["output"], snap["reasoning"]) == (400, 600, 80, 30)
+    assert (snap["input"], snap["cache_read"], snap["output"], snap["reasoning"]) == (800, 600, 80, 30)
     assert snap["steps"] == 2 and snap["cost"] == 0 and snap["telemetry_complete"] is False
 
 
 @test
-def codex_transcript_yields_commands_text_and_failure():
-    with Estate() as E:
-        t = E.tmp / "codex.jsonl"
-        t.write_text("\n".join(json.dumps(e) for e in [
-            {"type": "thread.started", "thread_id": "th_1"},
-            {"type": "item.started", "item": {"id": "i1", "type": "command_execution", "command": "python3 tests/run.py"}},
-            {"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "VERDICT: PASS\n\nok"}},
-            {"type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1}},
-        ]) + "\n")
-        p = dsp.parse_transcript(t)
-        assert p["session_id"] == "th_1" and p["commands"] == ["python3 tests/run.py"]
-        assert p["final_text"].startswith("VERDICT: PASS") and p["is_error"] is False
-        assert p["tokens"]["total"] == 10 and engine.ran_commands(t) == ["python3 tests/run.py"]
-        t.write_text(json.dumps({"type": "turn.failed", "error": {"message": "boom"}}) + "\n")
-        assert dsp.parse_transcript(t)["is_error"] is True
-
-
-@test
-def codex_researcher_seat_inlines_contract_and_reports_quota():
+def agy_researcher_seat_inlines_contract_and_reports_quota():
     reg = roles_mod.load()
-    assert roles_mod.seat("researcher", reg)["cli"] == "agy"  # the Codex path runs through a pinned model
+    assert roles_mod.seat("researcher", reg)["cli"] == "agy"
     with Estate() as E:
         out = E.tmp / "researcher"
         res = dsp.run_dispatch(brief="FAKE: ran grep -r x .\nFAKE: touch notes.md\n", role="researcher",
-                               cwd=E.work, out_dir=out, timeout=30, model="gpt-6.2-sol", effort="medium")
-        assert res.outcome == "ok" and res.model == "gpt-6.2-sol", res.as_row()
+                               cwd=E.work, out_dir=out, timeout=30, model="gemini-4-neon", effort="medium")
+        assert res.outcome == "ok" and res.model == "gemini-4-neon", res.as_row()
         assert res.tokens == {"input": 1000, "output": 200, "reasoning": 34, "total": 1234}
         assert res.session_id == "ses_fake" and (E.work / "notes.md").exists()
         assert engine.ran_commands(out / "transcript.jsonl") == ["grep -r x ."]
         call = E.fake_calls()[-1]
-        assert call["cli"] == "codex" and call["agent"] == "pl-researcher" and call["variant"] == "medium"
+        assert call["cli"] == "agy" and call["agent"] == "pl-researcher" and call["variant"] == "medium"
         assert "Headless worker contract" in call["brief"]
         res = dsp.run_dispatch(brief="FAKE: quota\n", role="document-writer", cwd=E.work, out_dir=E.tmp / "docq", timeout=30)
         assert res.outcome == "quota", res.as_row()
-
-
-@test
-def codex_rules_forbid_external_posting_and_drift_guard():
-    text = roles_mod.codex_rules()
-    assert 'prefix_rule(pattern = ["gh", "pr", "create"], decision = "forbidden"' in text
-    assert 'prefix_rule(pattern = ["curl", "-X", "POST"], decision = "forbidden"' in text
-    assert '"git"' not in text
-    with Estate() as E:
-        d = E.tmp / "rules"
-        assert roles_mod.codex_rules_drift(d) == [str(d / "pipeline.rules")]
-        roles_mod.write_codex_rules(d)
-        assert roles_mod.codex_rules_drift(d) == []
 
 
 @test
@@ -4434,33 +4386,14 @@ def plan_check_accepts_relative_and_absolute_gate_paths():
 
 
 @test
-def codex_usage_excludes_cached_input_and_is_never_negative():
-    from pipeline.usage import UsageAccumulator
-    ev = json.dumps({"type": "turn.completed", "usage": {
-        "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 200, "reasoning_output_tokens": 34}})
-    acc = UsageAccumulator()
-    acc.feed_line(ev)
-    s = acc.snapshot()
-    assert (s["input"], s["output"], s["reasoning"]) == (600, 200, 34), s
-    assert s["cache_read"] == 400 and s["provider_total"] == 1234, s
-    with Estate() as E:
-        t = E.tmp / "codex.jsonl"
-        t.write_text(ev + "\n")
-        p = dsp.parse_transcript(t)
-        assert p["tokens"] == {"input": 600, "output": 200, "reasoning": 34, "total": 834}, p["tokens"]
-        assert p["usage"]["provider_total"] == 1234 and p["usage"]["cache_read_tokens"] == 400
-        assert all(v >= 0 for v in p["tokens"].values())
-
-
-@test
 def irreconcilable_usage_is_clamped_and_marked_incomplete():
     from pipeline.usage import UsageAccumulator
-    # Codex input_tokens normally includes cached; a stream where cached > input must not go negative
+    # agy output_tokens includes thinking; a stream where thinking > output must not go negative
     acc = UsageAccumulator()
-    acc.feed_line(json.dumps({"type": "turn.completed", "usage": {
-        "input_tokens": 100, "cached_input_tokens": 900, "output_tokens": 10, "reasoning_output_tokens": 50}}))
+    acc.feed_line(json.dumps({"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "usage": {
+        "input_tokens": 100, "cache_read_tokens": 900, "output_tokens": 10, "thinking_tokens": 50, "total_tokens": 110}}}))
     s = acc.snapshot()
-    assert s["input"] == 0 and s["output"] == 10 and s["reasoning"] == 50, s
+    assert s["input"] == 100 and s["output"] == 0 and s["reasoning"] == 50, s
     assert s["telemetry_complete"] is False
     # legacy step_finish with a negative figure
     acc = UsageAccumulator()
@@ -4492,13 +4425,19 @@ def _reg_with(**seats):
 @test
 def google_family_maps_to_agy_and_effort_levels_are_validated_per_family():
     reg = roles_mod.load()
-    assert reg["clis"]["google"] == "agy" and roles_mod.CLIS == ("claude", "codex", "agy")
+    assert reg["clis"]["google"] == "agy" and roles_mod.CLIS == ("claude", "agy")
     for m in ("gemini-4-neon", "gemini-4-hydrogen"):
         assert roles_mod.family_of(m, reg) == "google" and roles_mod.cli_of(m, reg) == "agy", m
     assert roles_mod.EFFORTS["agy"] == ("low", "medium", "high", "xhigh")
-    # the other families are untouched
-    assert roles_mod.cli_of("claude-opus-5-5", reg) == "claude" and roles_mod.cli_of("gpt-6.2-sol", reg) == "codex"
-    assert roles_mod.EFFORTS["codex"] == ("minimal", "low", "medium", "high", "xhigh")
+    # the other family is untouched, and the retired openai family has no CLI
+    assert roles_mod.cli_of("claude-opus-5-5", reg) == "claude"
+    assert "openai" not in reg["families"] and "openai" not in reg["clis"] and "codex" not in roles_mod.EFFORTS
+    try:
+        roles_mod.cli_of("gpt-6.2-sol", reg)
+    except roles_mod.RegistryError:
+        pass
+    else:
+        raise AssertionError("a gpt model resolved to a CLI")
     # seats may sit on agy at its levels (in memory: no seat changes in the registry)
     roles_mod.validate(_reg_with(researcher=("gemini-4-neon", "medium"), **{"fast-worker": ("gemini-4-hydrogen", "low"),
                                                                            "reviewer-b": ("gemini-4-neon", "medium")}))
@@ -4719,8 +4658,8 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
         assert res.outcome == "failed" and "bwrap" in res.error and len(E.fake_calls()) == n_calls
         # (the verdict capture is tested through the engine's own review path: see
         # engine_review_path_captures_a_sealed_google_reviewers_verdict)
-        # sealed Claude and Codex seats are not wrapped: their own sandbox and denies are unchanged
-        for model in ("claude-opus-5-5", "gpt-6.2-sol"):
+        # a sealed Claude seat is not wrapped: its own sandbox and denies are unchanged
+        for model in ("claude-opus-5-5",):
             dsp.run_dispatch(brief="FAKE: say hi\n", role="reviewer-a", cwd=repo, out_dir=E.tmp / ("o-" + model),
                              timeout=30, model=model, effort="high", reg=roles_mod.load())
             assert "--ro-bind" not in E.fake_calls()[-1]["argv"]
@@ -4793,7 +4732,7 @@ def a_sealed_google_seat_has_no_credentials_to_push_with_whatever_it_executes():
         (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
         hides = dsp.credential_hides(home, environ={})
         assert not any(".gemini" in x for x in hides) and str(home / ".ssh") in hides and str(home / ".config" / "gh") in hides
-        # the Claude and Codex paths are not given any of this
+        # the Claude path is not given any of this
         assert dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="agy", sealed=False).count("--tmpfs") \
             < dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="agy", sealed=True).count("--tmpfs")
         assert str(home / ".ssh") not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="claude")
@@ -5078,7 +5017,7 @@ def agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_disca
         res = dsp.run_dispatch(brief="FAKE: ran ls\nFAKE: tool view_file\nFAKE: say fine\n", role="implementer", cwd=E.work,
                                out_dir=E.tmp / "v5", timeout=60, model="gemini-4-neon", effort="medium", reg=reg)
         assert res.outcome == "ok" and res.final_text == "fine"
-        # the Claude and Codex paths watch nothing (the fake ignores the directive there)
+        # the Claude path watches nothing (the fake ignores the directive there)
         res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: say fine\n", role="implementer", cwd=E.work,
                                out_dir=E.tmp / "v6", timeout=60, reg=reg)
         assert res.outcome == "ok" and res.tool_violation is None

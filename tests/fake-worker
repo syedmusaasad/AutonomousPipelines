@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Fake worker CLI for the characterization suite. Stands in for the three worker CLIs:
+"""Fake worker CLI for the characterization suite. Stands in for the two worker CLIs:
 
   claude  `claude -p --output-format stream-json --verbose --agent pl-<role>
           --model M --effort E ...` -> Claude Code stream-json events
-  codex   `codex exec --json --model M -c model_reasoning_effort="E" ... -`
-          -> Codex --json events (agent comes from $PIPELINE_ROLE)
   agy     `agy --input-format stream-json --output-format stream-json --model M-E ... -p ""`
           -> Antigravity stream-json events; the brief is one NDJSON `{"event":"user","message":
           {"content": ...}}` line on stdin; the effort is the model id's suffix (agent comes from
@@ -27,7 +25,7 @@ FAKE directives (in the brief task text):
   FAKE: hang                    sleep forever without writing to stdout (stall)
   FAKE: fail-on-model <substr>  exit 1 immediately if --model contains substr
   FAKE: fail-unless-retry       exit 1 unless the brief contains 'Previous attempt failed'
-  FAKE: verdict <V>             final message `VERDICT: V ...` (a sealed codex reviewer
+  FAKE: verdict <V>             final message `VERDICT: V ...` (a sealed agy reviewer
                                 cannot write; a claude worker also writes $REVIEW_OUT/review.md)
   FAKE: verdict-seq V1,V2,...   verdict by reviewer invocation (NONE = no verdict line)
   FAKE: verdict-by-agent a=V1,V2 b=V   verdict per reviewer, keyed on the agent name suffix
@@ -65,7 +63,7 @@ import shlex
 import sys
 import time
 
-MODE = "codex" if sys.argv[1:2] == ["exec"] else "agy" if "--input-format" in sys.argv[1:] else "claude"
+MODE = "agy" if "--input-format" in sys.argv[1:] else "claude"
 AGY_EFFORTS = ("low", "medium", "high", "xhigh")
 SESSION = "ses_fake"
 
@@ -80,11 +78,7 @@ def emit_start(model):
                                                                   "tools": ["run_command", "write_to_file", "search_web", "read_url_content"],
                                                                   "permission_mode": "always-proceed"}})
         return
-    if MODE == "claude":
-        out({"type": "system", "subtype": "init", "session_id": SESSION, "model": model})
-    else:
-        out({"type": "thread.started", "thread_id": SESSION})
-        out({"type": "turn.started"})
+    out({"type": "system", "subtype": "init", "session_id": SESSION, "model": model})
 
 
 def emit_text(text):
@@ -92,11 +86,8 @@ def emit_text(text):
         out({"event": "step_update", "step_update": {"conversation_id": SESSION, "step_index": 9, "state": "ACTIVE",
                                                      "step_type": "agent_response", "text_delta": text}})
         return
-    if MODE == "claude":
-        out({"type": "assistant", "session_id": SESSION,
-             "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
-    else:
-        out({"type": "item.completed", "item": {"id": "item_msg", "type": "agent_message", "text": text}})
+    out({"type": "assistant", "session_id": SESSION,
+         "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
 
 
 def emit_command(cmd, n):
@@ -105,12 +96,8 @@ def emit_command(cmd, n):
              "step_type": "tool", "tool_name": "run_command",
              "tool_info": {"name": "run_command", "parameters": {"CommandLine": cmd}}}})
         return
-    if MODE == "claude":
-        out({"type": "assistant", "session_id": SESSION, "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": f"toolu_ran_{n}", "name": "Bash", "input": {"command": cmd}}]}})
-    else:
-        out({"type": "item.started", "item": {"id": f"item_cmd_{n}", "type": "command_execution",
-                                              "command": cmd, "status": "in_progress"}})
+    out({"type": "assistant", "session_id": SESSION, "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": f"toolu_ran_{n}", "name": "Bash", "input": {"command": cmd}}]}})
 
 
 def emit_finish(text, code):
@@ -122,17 +109,11 @@ def emit_finish(text, code):
             res["finished_reason"] = "error"
         out({"event": "result", "result": res})
         return
-    if MODE == "claude":
-        out({"type": "result", "subtype": "success" if code == 0 else "error_during_execution",
-             "is_error": code != 0, "result": text, "session_id": SESSION, "num_turns": 1,
-             "total_cost_usd": 0.0123,
-             "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-                       "output_tokens": 234, "output_tokens_details": {"thinking_tokens": 34}}})
-    elif code == 0:
-        out({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 0,
-                                                 "output_tokens": 200, "reasoning_output_tokens": 34}})
-    else:
-        out({"type": "turn.failed", "error": {"message": f"exit {code}"}})
+    out({"type": "result", "subtype": "success" if code == 0 else "error_during_execution",
+         "is_error": code != 0, "result": text, "session_id": SESSION, "num_turns": 1,
+         "total_cost_usd": 0.0123,
+         "usage": {"input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                   "output_tokens": 234, "output_tokens_details": {"thinking_tokens": 34}}})
 
 
 def emit_quota_error():
@@ -142,14 +123,10 @@ def emit_quota_error():
                                                     "model. Your quota resets in 4 hours",
                                            "finished_reason": "error"}})
         return
-    if MODE == "claude":
-        out({"type": "rate_limit_event", "session_id": SESSION,
-             "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1794056400}})
-        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SESSION,
-             "result": "Claude usage limit reached. Your limit will reset at 5am."})
-    else:
-        out({"type": "error", "message": "You've hit your usage limit. Try again in 3 hours."})
-        out({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
+    out({"type": "rate_limit_event", "session_id": SESSION,
+         "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1794056400}})
+    out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SESSION,
+         "result": "Claude usage limit reached. Your limit will reset at 5am."})
 
 
 def parse_args(argv):
@@ -204,13 +181,6 @@ def main():
         if os.environ.get("FAKE_REQUIRE_AGENT") and agent_src is None:  # like the real CLI
             print(f"error: --agent '{agent}' not found", file=sys.stderr, flush=True)
             sys.exit(1)
-    elif MODE == "codex":
-        agent_src, agent_prompt = None, ""
-        if argv[-1] != "-" or "--json" not in argv:
-            print("error: codex exec needs --json and the prompt on stdin (-)", file=sys.stderr, flush=True)
-            sys.exit(2)
-        agent = "pl-" + os.environ.get("PIPELINE_ROLE", "")
-        variant = args.get("c:model_reasoning_effort")
     else:
         agy_effort = args.get("effort")
         if args.get("input-format") != "stream-json" or args.get("output-format") != "stream-json" or "-p" not in argv:

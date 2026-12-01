@@ -34,7 +34,7 @@ def run_plan(E, text, sub="p", timeout=60, run_id=None):
 
 
 class TestReviewProvenance(unittest.TestCase):
-    """Review provenance and isolation tests (two sealed reviewers: Claude Code + Codex)."""
+    """Review provenance and isolation tests (two sealed reviewers: Claude Code + agy)."""
 
     def _review_path(self, E, rid, phase=1, name="reviewer-a"):
         return Path(E.estate) / "runs" / rid / f"phase-{phase}/review/{name}/review.md"

@@ -109,7 +109,7 @@ def render(data: dict) -> str:
     out.append("")
     out += ["### Usage-limit hits by model", "",
             "Dispatches the subscription refused for usage limits (Claude rate_limit_event",
-            "rejected, Codex usage-limit error). There is no fallback seat; these are retried.", "",
+            "rejected, agy quota error). There is no fallback seat; these are retried.", "",
             "| model | limit hits | dispatches |", "|---|---|---|"]
     for m, ds in sorted(by_model.items(), key=lambda kv: -sum(1 for d in kv[1] if d["outcome"] == "quota")):
         hits = sum(1 for d in ds if d["outcome"] == "quota")

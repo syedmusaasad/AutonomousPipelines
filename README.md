@@ -3,11 +3,10 @@
 A plan-driven engine that dispatches headless coding workers. The operator talks to one
 interactive agent; everything else is machinery. Work outside the journal did not happen.
 
-Workers run on three CLIs: Claude Code (`claude -p`, a Claude subscription) for the
-Anthropic seats, Codex (`codex exec`, a ChatGPT subscription) for OpenAI seats (none now) and
-Antigravity (`agy -p`, a Google sign-in) for the Google seats (`gemini-4-neon`,
-`gemini-4-hydrogen`): fast-worker, researcher and reviewer-b sit on Antigravity. No seat
-sits on Codex now; the backend and the operator's Codex login stay installed.
+Workers run on two CLIs: Claude Code (`claude -p`, a Claude subscription) for the
+Anthropic seats and Antigravity (`agy -p`, a Google sign-in) for the Google seats
+(`gemini-4-neon`, `gemini-4-hydrogen`): fast-worker, researcher and reviewer-b sit on
+Antigravity. The pipeline has no Codex backend.
 
 ## Install
 
@@ -21,8 +20,7 @@ pl              # the interactive seat
 ```
 
 Bootstrap records the estate (state root) on the most reliable local disk, installs
-launchers, renders Claude Code agent files into `~/.claude/agents` and the Codex
-execpolicy rules into `~/.codex/rules/pipeline.rules`, adds a SessionStart
+launchers, renders Claude Code agent files into `~/.claude/agents`, adds a SessionStart
 hook that keys runs to the conversation, and starts the sentry as a systemd user unit.
 
 ## The two shapes

@@ -202,13 +202,12 @@ def cmd_adopt(a):
 def cmd_render_agents(a):
     for p in roles_mod.write_agents():
         print(p)
-    print(roles_mod.write_codex_rules())
     print(roles_mod.write_user_settings())
     return 0
 
 
 def cmd_check_agents(a):
-    d = roles_mod.drift() + roles_mod.codex_rules_drift() + roles_mod.user_settings_drift()
+    d = roles_mod.drift() + roles_mod.user_settings_drift()
     if d:
         print("DRIFT: generated agent files differ from registry rendering:")
         for x in d:
@@ -327,7 +326,7 @@ def cmd_trial_report(a):
         return 1
 
     # One row per arm; the arm string is the model and effort, so it is not repeated as a column.
-    # Codex reports no cost, so total tokens are always shown next to it.
+    # agy reports no cost, so total tokens are always shown next to it.
     reviewers = sorted({r for v in arms.values() for r in (v.get("reviewer_quality") or {})})
     rq_head = "".join(f" {r.replace('reviewer-', 'q_rev-'):>8}" for r in reviewers)
     print(f"{'model':<34} {'effort':<7} {'family':<10} {'quality':>8}{rq_head} {'wall_s':>8} {'tokens':>10} {'cost':>8} {'in_band':>8} {'chosen':>7}")

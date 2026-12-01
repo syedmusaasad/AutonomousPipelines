@@ -36,7 +36,6 @@ class Estate:
             "FAKE_RCLONE_ROOT": str(self.tmp / "fake-remote"),
             "PIPELINE_LOCAL_COLD": str(self.local_cold),
             "PIPELINE_AGENTS_DIR": str(self.agents),
-            "PIPELINE_CODEX_RULES_DIR": str(self.tmp / "codex-rules"),
             "PIPELINE_CLAUDE_SETTINGS": str(self.tmp / "claude-settings.json"),
             "PIPELINE_ROBLOX_SKILLS_DIR": str(self.roblox_skills),
             "PIPELINE_POLL_S": "0.2",
