@@ -260,6 +260,11 @@ def main():
         try:
             invocation += sum(1 for line in open(log) if (row := json.loads(line)).get("agent") == agent
                               and row.get("cwd") == cwd)
+            # a sealed seat's earlier calls sit in its scratch directories (see below); they count too
+            import glob
+            for f in glob.glob(os.path.join(os.path.dirname(log), "**", "tmp", "fake-calls.jsonl"), recursive=True):
+                invocation += sum(1 for line in open(f) if (row := json.loads(line)).get("agent") == agent
+                                  and row.get("cwd") == cwd)
         except (OSError, json.JSONDecodeError):
             pass
     if log:
@@ -283,6 +288,24 @@ def main():
     default = env.get("FAKE_DEFAULT")
     if default and not directives:
         directives = default.split(";")
+    # A plan-wide `FAKE: touch|append ...` line also reaches the reviewers (they get the same brief).
+    # A sealed agy reviewer runs in a read-only sandbox and has no business writing a phase's
+    # files, so those lines are skipped for it when their target is unwritable (EROFS). `write`
+    # stays strict: the sealing tests use it to prove a sealed seat is refused.
+    if MODE == "agy" and env.get("PIPELINE_ROLE", "").startswith("reviewer"):
+        def _writable(d):
+            parts = d.split(None, 2)
+            if parts[0] not in ("touch", "append", "touch-if-retry", "touch-on-call", "write-on-call") or len(parts) < 2:
+                return True
+            two = parts[0] in ("touch-on-call", "write-on-call")   # <n> <path> ...
+            if two and len(parts) < 3:
+                return True
+            tgt = parts[2].split(None, 1)[0] if two else parts[1]
+            d0 = os.path.dirname(path(tgt)) or "."
+            while d0 and not os.path.exists(d0):
+                d0 = os.path.dirname(d0)
+            return os.access(d0 or "/", os.W_OK)
+        directives = [d for d in directives if _writable(d)]
     code = 0
     text_out = "done"
     for d in directives:

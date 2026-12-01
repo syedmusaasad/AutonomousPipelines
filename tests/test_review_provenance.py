@@ -209,7 +209,7 @@ FAKE: verdict PASS
             self.assertIn(roles_mod.family_of(worker["model"], reg), fams.values())  # one shares, one does not
             self.assertTrue(any(f != roles_mod.family_of(worker["model"], reg) for f in fams.values()))
             clis = {x["reviewer"]: roles_mod.cli_of(x["model"], reg) for x in v}
-            self.assertEqual(clis, {"reviewer-a": "claude", "reviewer-b": "codex"})
+            self.assertEqual(clis, {"reviewer-a": "claude", "reviewer-b": "agy"})
 
     def test_fake_worker_logs_review_out_context(self):
         """Each reviewer dispatch carries its own absolute REVIEW_OUT, on its own CLI."""
@@ -225,9 +225,10 @@ FAKE: verdict PASS
             for c in calls.values():
                 self.assertTrue(c.get("REVIEW_OUT", "").startswith("/"), c)
             self.assertNotEqual(calls["pl-reviewer-a"]["REVIEW_OUT"], calls["pl-reviewer-b"]["REVIEW_OUT"])
-            self.assertEqual((calls["pl-reviewer-a"]["cli"], calls["pl-reviewer-b"]["cli"]), ("claude", "codex"))
+            self.assertEqual((calls["pl-reviewer-a"]["cli"], calls["pl-reviewer-b"]["cli"]), ("claude", "agy"))
             b_argv = calls["pl-reviewer-b"]["argv"]
-            self.assertEqual(b_argv[b_argv.index("--sandbox") + 1], "read-only")
+            self.assertEqual(b_argv[b_argv.index("--model") + 1], "gemini-4-neon-medium")
+            self.assertNotIn("--sandbox", b_argv)
             self.assertNotIn("--sandbox", calls["pl-reviewer-a"]["argv"])
 
 

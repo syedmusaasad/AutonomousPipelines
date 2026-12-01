@@ -378,7 +378,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
         rv = reg["roles"][name]
         assert rv["sealed"] and not rv["tools"]["edit"], name
     assert roles_mod.seat("reviewer-a", reg)["cli"] == "claude"
-    assert roles_mod.seat("reviewer-b", reg)["cli"] == "codex"
+    assert roles_mod.seat("reviewer-b", reg)["cli"] == "agy"
     assert roles_mod.reviewer_roles(reg) == ("reviewer-a", "reviewer-b")
     import copy
     for mutate, why in (
@@ -388,8 +388,8 @@ def registry_validates_clis_seals_and_retired_fallbacks():
         (lambda b: b["roles"]["reviewer-b"]["tools"].__setitem__("edit", True), "reviewer-b with edit accepted"),
         (lambda b: b["roles"]["reviewer-a"].__setitem__("sealed", False), "unsealed reviewer-a accepted"),
         (lambda b: b["roles"]["reviewer-b"].__setitem__("sealed", False), "unsealed reviewer-b accepted"),
-        (lambda b: (b["roles"]["reviewer-a"].__setitem__("model", "gpt-6.1-sol"),
-                    b["roles"]["reviewer-a"].__setitem__("effort", "high")), "two reviewers on one family accepted"),
+        (lambda b: (b["roles"]["reviewer-a"].__setitem__("model", "gemini-4-neon"),
+                    b["roles"]["reviewer-a"].__setitem__("effort", "medium")), "two reviewers on one family accepted"),
         (lambda b: b["roles"]["reviewer-b"].__setitem__("model", "claude-opus-5-5"), "two claude reviewers accepted"),
         (lambda b: b["roles"]["fast-worker"].__setitem__("external_post", True), "external_post accepted"),
         (lambda b: b["roles"]["implementer"].__setitem__("model", "grok-4-7"), "model with no CLI accepted"),
@@ -410,13 +410,13 @@ def registry_validates_clis_seals_and_retired_fallbacks():
 
 @test
 def registry_seats_match_operator_choice():
-    """DECISION leave-devpass (2026-11-07): the operator's seats, verbatim."""
+    """DECISION gemini-seats (2026-11-30): the operator's seats, verbatim (the six Claude seats unchanged)."""
     reg = roles_mod.load()
     want = {
         "interactive": ("claude-fable-5-2", "medium"), "implementer": ("claude-sonnet-5-5", "high"),
-        "fast-worker": ("gpt-6-luna", "low"), "lane-worker": ("claude-haiku-5-5", "low"),
-        "researcher": ("gpt-6.2-sol", "medium"), "document-writer": ("claude-sonnet-5-5", "high"),
-        "frontend-worker": ("claude-sonnet-5-5", "high"), "reviewer-a": ("claude-opus-5-5", "high"), "reviewer-b": ("gpt-6.2-sol", "high"),
+        "fast-worker": ("gemini-4-hydrogen", "low"), "lane-worker": ("claude-haiku-5-5", "low"),
+        "researcher": ("gemini-4-neon", "medium"), "document-writer": ("claude-sonnet-5-5", "high"),
+        "frontend-worker": ("claude-sonnet-5-5", "high"), "reviewer-a": ("claude-opus-5-5", "high"), "reviewer-b": ("gemini-4-neon", "medium"),
     }
     got = {k: (v["model"], v["effort"]) for k, v in reg["roles"].items()}
     assert got == want, got
@@ -978,20 +978,21 @@ FAKE: verdict-by-agent a=PASS b=CONCERNS
         v = {x["reviewer"]: x for x in _review_verdicts(rid)}
         assert set(v) == {"reviewer-a", "reviewer-b"} and len(_review_verdicts(rid)) == 2
         assert (v["reviewer-a"]["verdict"], v["reviewer-a"]["model"]) == ("PASS", "claude-opus-5-5")
-        assert (v["reviewer-b"]["verdict"], v["reviewer-b"]["model"]) == ("CONCERNS", "gpt-6.2-sol")
+        assert (v["reviewer-b"]["verdict"], v["reviewer-b"]["model"]) == ("CONCERNS", "gemini-4-neon")
         calls = _reviewer_calls(E)
         assert len(calls) == 2
         by = {c["agent"]: c for c in calls}
-        assert by["pl-reviewer-a"]["cli"] == "claude" and by["pl-reviewer-b"]["cli"] == "codex"
+        assert by["pl-reviewer-a"]["cli"] == "claude" and by["pl-reviewer-b"]["cli"] == "agy"
         assert by["pl-reviewer-a"]["REVIEW_OUT"] != by["pl-reviewer-b"]["REVIEW_OUT"]
-        # reviewer-a (Claude Code) carries the sealed denies; reviewer-b (Codex) the read-only sandbox
+        # reviewer-a (Claude Code) carries the sealed denies; reviewer-b (Antigravity) runs in the read-only bubblewrap sandbox
         a_argv, b_argv = by["pl-reviewer-a"]["argv"], by["pl-reviewer-b"]["argv"]
         denied = a_argv[a_argv.index("--disallowed-tools") + 1].split(",")
         for d in ("Edit", "Write", "NotebookEdit", "Bash(git push *)", "Bash(git commit *)", "Bash(rm *)"):
             assert d in denied, d
         assert "Edit" not in a_argv[a_argv.index("--allowed-tools") + 1].split(",")
         assert "--sandbox" not in a_argv
-        assert b_argv[b_argv.index("--sandbox") + 1] == "read-only" and "--disallowed-tools" not in b_argv
+        assert b_argv[b_argv.index("--model") + 1] == "gemini-4-neon-medium"
+        assert "--sandbox" not in b_argv and "--disallowed-tools" not in b_argv
         # each record is the reviewer's own final message
         for name, verdict in (("reviewer-a", "PASS"), ("reviewer-b", "CONCERNS")):
             assert Path(v[name]["review"]).read_text().startswith(f"VERDICT: {verdict}")
@@ -1058,7 +1059,7 @@ FAKE: verdict PASS
 
 @test
 def one_reviewer_unavailable_fails_the_attempt():
-    for model in ("claude-opus-5-5", "gpt-6.2-sol"):
+    for model in ("claude-opus-5-5", "gemini-4-neon"):
         with Estate() as E:
             rid, p, r, st = run_plan(E, f"""## Phase 1: work (implementer)
 REVIEW: cross
@@ -1305,7 +1306,9 @@ def codex_reviewer_argv_is_sealed_read_only_on_stdin():
     assert "--dangerously-bypass-approvals-and-sandbox" in open_argv and "--sandbox" not in open_argv
     with Estate() as E:
         out = E.tmp / "d"
-        res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=E.work, out_dir=out, timeout=30)
+        # no seat sits on Codex now: the Codex path is exercised through a pinned model on the reviewer seat
+        res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=E.work, out_dir=out, timeout=30,
+                               model="gpt-6.2-sol", effort="high")
         assert res.outcome == "ok" and res.final_text.startswith("VERDICT: PASS"), res.as_row()
         assert res.tokens["total"] == 1234 and res.model == "gpt-6.2-sol"
         call = E.fake_calls()[-1]
@@ -1815,7 +1818,8 @@ def trial_is_a_plan_with_pinned_models_third_family_scorer_and_three_axis_decisi
 
 
 def _mixed_trial_plan(reg, tasks, arm_map=None):
-    return trial.trial_plan("implementer", ["gpt-6.1-sol"], tasks, "score clarity 0-10", Path("/w"), reg,
+    # arms on Anthropic (the implementer seat) and Google: both reviewers' families are used
+    return trial.trial_plan("implementer", ["gemini-4-neon@medium"], tasks, "score clarity 0-10", Path("/w"), reg,
                             arm_map_out=arm_map)
 
 
@@ -1855,7 +1859,7 @@ def trial_plan_demotes_rubric_and_task_headings_so_the_plan_parses():
     reg = roles_mod.load()
     tasks = [("t1", "do one\n## Sneaky heading\nmore"), ("t2", "do two")]
     rubric = "intro\n## How to score\n- be right\n## Phase 9: evil (implementer)\n"
-    text = trial.trial_plan("implementer", ["gpt-6.1-sol"], tasks, rubric, Path("/w"), reg)
+    text = trial.trial_plan("implementer", ["gemini-4-neon@medium"], tasks, rubric, Path("/w"), reg)
     pl = planmod.parse_text(text, Path("/w/plan.md"))
     assert len(pl.phases) == 6
     assert "**How to score**" in text and "**Sneaky heading**" in text
@@ -1988,7 +1992,7 @@ def plan_xhigh_reaches_each_cli_argv():
 @test
 def trial_claude_arm_runs_for_a_codex_seat_and_codex_arm_for_a_claude_seat():
     reg = roles_mod.load()
-    assert reg["roles"]["researcher"]["model"].startswith("gpt-")       # Codex seat
+    assert reg["roles"]["researcher"]["model"].startswith("gemini-")    # Antigravity seat
     assert reg["roles"]["implementer"]["model"].startswith("claude-")   # Claude seat
     reg_text = roles_mod.REGISTRY.read_text()
     os.environ["FAKE_REQUIRE_AGENT"] = "1"
@@ -3270,11 +3274,11 @@ def codex_transcript_yields_commands_text_and_failure():
 @test
 def codex_researcher_seat_inlines_contract_and_reports_quota():
     reg = roles_mod.load()
-    assert roles_mod.seat("researcher", reg)["cli"] == "codex"
+    assert roles_mod.seat("researcher", reg)["cli"] == "agy"  # the Codex path runs through a pinned model
     with Estate() as E:
         out = E.tmp / "researcher"
         res = dsp.run_dispatch(brief="FAKE: ran grep -r x .\nFAKE: touch notes.md\n", role="researcher",
-                               cwd=E.work, out_dir=out, timeout=30)
+                               cwd=E.work, out_dir=out, timeout=30, model="gpt-6.2-sol", effort="medium")
         assert res.outcome == "ok" and res.model == "gpt-6.2-sol", res.as_row()
         assert res.tokens == {"input": 1000, "output": 200, "reasoning": 34, "total": 1234}
         assert res.session_id == "ses_fake" and (E.work / "notes.md").exists()

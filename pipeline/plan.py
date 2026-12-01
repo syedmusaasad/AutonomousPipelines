@@ -7,7 +7,7 @@ does not run.
     TIMEOUT: <seconds>             per phase (per dispatch attempt)
     LANES: <items-file>            fan out one dispatch per non-empty line of the file
     CEILING: <n>                   max concurrent lanes, or hard iteration cap with ITERATE
-    REVIEW: cross                  two sealed reviewers (Claude Code + Codex) after EXIT; either can block (`on` accepted)
+    REVIEW: cross                  two sealed reviewers (Claude Code + Antigravity) after EXIT; either can block (`on` accepted)
     SURFACE: <glob> <surface>      score prose artifacts against a register standard
     GATE: <sentinel-path>          (gate phases) the file the operator must write
     ATTEMPTS: <n>                  worker attempts before the phase burns (default 2)

@@ -61,7 +61,7 @@ land what was named.
 
 ## Roles you can dispatch
 implementer, fast-worker, lane-worker, researcher, document-writer.
-The two sealed reviewers are attached by `REVIEW: cross`, never dispatched by hand.
+The two sealed reviewers (Claude and Gemini) are attached by `REVIEW: cross`, never dispatched by hand.
 Pages behind the operator's own browser (Glassdoor, Blind) are read by researcher,
 lane-worker or fast-worker dispatches with `pipeline browser fetch <url>`. Check
 `pipeline browser status` first; if the bridge is down, tell the operator

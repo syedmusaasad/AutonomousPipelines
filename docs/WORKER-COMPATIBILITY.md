@@ -6,6 +6,11 @@ DevPass Code is retired. A seat's model family picks its CLI (`clis` in
 roles/registry.json): anthropic seats run on Claude Code, openai seats on Codex, google
 seats on Antigravity (`agy`, 1.5.20).
 
+Seats today (DECISION gemini-seats, 2026-11-30): fast-worker (gemini-4-hydrogen low), researcher
+(gemini-4-neon medium) and reviewer-b (gemini-4-neon medium, sealed) run on Antigravity; the six
+Claude seats run on Claude Code. No seat runs on Codex (the codex binary and the operator's login stay
+installed; the Codex path is kept and exercised in the suite through pinned models).
+
 ## Claude Code seats (`claude -p`)
 
 ```
@@ -60,7 +65,7 @@ codex exec --json --model gpt-6.1-sol -c model_reasoning_effort="high"
 
 - Codex has no agent files: the contract and role prompt lead the stdin prompt,
   followed by the brief.
-- Unsealed seats (fast-worker) run with `--dangerously-bypass-approvals-and-sandbox`
+- Unsealed seats run with `--dangerously-bypass-approvals-and-sandbox`
   instead of `--sandbox read-only`. Codex's `workspace-write` sandbox makes `.git`
   read-only, so `git commit` failed with an `index.lock` error when tested. External
   posting is refused by the generated execpolicy file `~/.codex/rules/pipeline.rules`
@@ -69,7 +74,8 @@ codex exec --json --model gpt-6.1-sol -c model_reasoning_effort="high"
   check` marks `gh pr create` and `curl -X POST` forbidden while `git commit` passes.
   The rules file is global, so it also applies to Codex sessions you start yourself.
 - There are two sealed reviewers, and a reviewed phase dispatches both in parallel.
-  reviewer-b (Codex) is sealed in a read-only sandbox (verified with `codex sandbox`:
+  reviewer-b (now Antigravity, see the Google seats below) is sealed in the bubblewrap read-only
+  sandbox; a Codex reviewer would be sealed in a read-only sandbox (verified with `codex sandbox`:
   reads work, writes fail with "Read-only file system"). reviewer-a (Claude Code) runs
   under `--permission-mode dontAsk` with Edit, Write, NotebookEdit and the sealed shell
   commands (`git commit`, `git push`, `rm`, `mv`) denied; it has a rendered agent file
@@ -188,6 +194,10 @@ Checked against the installed binary (`agy --help`, `agy models`):
   dispatch fails closed. Reads, network and the process table are untouched, so the
   researcher's web access and `pipeline` commands work.
 - The final message is the review record or the CAPTURE JSON, exactly as for Codex.
+- Browser bridge: the researcher and fast-worker (grant `browser`) read Glassdoor and Blind with
+  `pipeline browser fetch <url>` through their shell. The dispatch sets `PIPELINE_ROLE` for every CLI
+  (`pipeline.browser.role_allowed` reads it) and an unsealed agy seat has the shell and the network, so the
+  instructions in roles/researcher.md work unchanged on agy. A sealed seat (reviewers) has no `browser` grant.
 - A `result` (or `error` event) whose error names a quota (`You have exhausted your quota on
   this model.`, `RESOURCE_EXHAUSTED`) is a usage limit: a deliberate stop, no fallback model.
   A reset time is reported when the text gives one (`resets in ...`, `reset after ...`), read from

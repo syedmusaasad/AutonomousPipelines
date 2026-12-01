@@ -202,7 +202,7 @@
     },
     "fast-worker": {
       "purpose": "Small, well-specified, cheap: a fetch, a one-line fix, a file rename.",
-      "model": "gpt-6-luna",
+      "model": "gemini-4-hydrogen",
       "effort": "low",
       "band": "tolerant",
       "tools": {
@@ -278,6 +278,18 @@
           },
           "at": "2026-11-07T18:00:00+00:00",
           "why": "DECISION operator-seats (2026-11-07): operator set this seat directly, outside pipeline trial. fast-worker moves to Codex (gpt-6-luna@low); researcher and document-writer move to Gemini 3.8 Flash on the Antigravity CLI."
+        },
+        {
+          "from": {
+            "model": "gpt-6-luna",
+            "effort": "low"
+          },
+          "to": {
+            "model": "gemini-4-hydrogen",
+            "effort": "low"
+          },
+          "at": "2026-12-01T14:00:00+00:00",
+          "why": "DECISION gemini-seats (2026-11-30): the operator dropped the ChatGPT subscription in favour of Gemini and approved this lineup: researcher gpt-6.2-sol medium to gemini-4-neon medium; reviewer-b gpt-6.2-sol high to gemini-4-neon medium; fast-worker gpt-6-luna low to gemini-4-hydrogen low. Basis: Artificial Analysis index and minutes per task (Neon medium 55 at 8.5; Sol medium 52 at 3.7; Sol high 55 at 5.5; Hydrogen low 27 at 1.5). Not trialled."
         }
       ]
     },
@@ -352,7 +364,7 @@
     },
     "researcher": {
       "purpose": "Reads, fetches, compares; writes findings to files with sources. Never edits code.",
-      "model": "gpt-6.2-sol",
+      "model": "gemini-4-neon",
       "effort": "medium",
       "band": "critical",
       "tools": {
@@ -502,6 +514,18 @@
           },
           "at": "2026-11-18T12:00:00+00:00",
           "why": "DECISION gpt-6.2-sol: operator asked to move GPT seats to their latest counterparts. gpt-6.2-sol is the current Sol model; availability on the Codex account confirmed by a live call. Not trialled: the plan 016 researcher trial ran on gpt-6.1-sol."
+        },
+        {
+          "from": {
+            "model": "gpt-6.2-sol",
+            "effort": "medium"
+          },
+          "to": {
+            "model": "gemini-4-neon",
+            "effort": "medium"
+          },
+          "at": "2026-12-01T14:00:00+00:00",
+          "why": "DECISION gemini-seats (2026-11-30): the operator dropped the ChatGPT subscription in favour of Gemini and approved this lineup: researcher gpt-6.2-sol medium to gemini-4-neon medium; reviewer-b gpt-6.2-sol high to gemini-4-neon medium; fast-worker gpt-6-luna low to gemini-4-hydrogen low. Basis: Artificial Analysis index and minutes per task (Neon medium 55 at 8.5; Sol medium 52 at 3.7; Sol high 55 at 5.5; Hydrogen low 27 at 1.5). Not trialled."
         }
       ]
     },
@@ -750,8 +774,8 @@
     },
     "reviewer-b": {
       "purpose": "Sealed reviewer: a headless session reads the work and returns a verdict; never edits.",
-      "model": "gpt-6.2-sol",
-      "effort": "high",
+      "model": "gemini-4-neon",
+      "effort": "medium",
       "band": "critical",
       "sealed": true,
       "tools": {
@@ -874,6 +898,18 @@
           },
           "at": "2026-11-18T12:00:00+00:00",
           "why": "DECISION gpt-6.2-sol: operator asked to move GPT seats to their latest counterparts. gpt-6.2-sol is the current Sol model; availability on the Codex account confirmed by a live call. Not trialled: the plan 016 researcher trial ran on gpt-6.1-sol."
+        },
+        {
+          "from": {
+            "model": "gpt-6.2-sol",
+            "effort": "high"
+          },
+          "to": {
+            "model": "gemini-4-neon",
+            "effort": "medium"
+          },
+          "at": "2026-12-01T14:00:00+00:00",
+          "why": "DECISION gemini-seats (2026-11-30): the operator dropped the ChatGPT subscription in favour of Gemini and approved this lineup: researcher gpt-6.2-sol medium to gemini-4-neon medium; reviewer-b gpt-6.2-sol high to gemini-4-neon medium; fast-worker gpt-6-luna low to gemini-4-hydrogen low. Basis: Artificial Analysis index and minutes per task (Neon medium 55 at 8.5; Sol medium 52 at 3.7; Sol high 55 at 5.5; Hydrogen low 27 at 1.5). Not trialled."
         }
       ]
     }
