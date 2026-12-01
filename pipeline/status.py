@@ -60,6 +60,10 @@ def run_report(run_id: str) -> dict:
             waiting.append(f"ITERATE-CEILING: {detail[len('ITERATE-CEILING:'):].strip()[:200]}  "
                             f"(the loop exhausted its CEILING without EXIT passing; raise CEILING or fix the phase, "
                             f"then `pipeline resume {run_id}`)")
+        elif st["stopped"] == "tool_violation":
+            waiting.append(f"tool_violation: {detail[:300]}  (nothing was rolled back or retried; the dispatch.end row "
+                           f"names the tool and the role; inspect `git status` in the workdir, remove what the worker "
+                           f"left if unwanted, fix the seat's grant or the brief, then `pipeline resume {run_id}`)")
         else:
             waiting.append(f"deliberate stop [{st['stopped']}]: {detail[:200]}  (resume with `pipeline resume {run_id}` after judging)")
     # dispatch.end rows, not the collapsed per-id state: older journals reuse one
@@ -138,7 +142,7 @@ def render(reports: list, *, scope: str) -> str:
 # ---- inspect: everything about one run, in one read-only report ----------------
 
 _EVENT_KEYS = ("phase", "role", "model", "outcome", "wall_s", "ok", "verdict", "reviewer", "reason", "detail",
-               "by", "old_pid", "new_pid", "pid", "sentinel", "attempt", "note")
+               "by", "old_pid", "new_pid", "pid", "sentinel", "attempt", "note", "tool_violation")
 
 
 def _hms(t) -> str:
@@ -159,6 +163,10 @@ def inspect(run_id: str, events: int = 15) -> str:
     out = [f"{run_id}  {rep['verdict']}  plan={rep['plan']}"]
     if st.get("stopped"):
         out.append(f"  stop: [{st['stopped']}] {(st.get('stop_detail') or '')[:400]}")
+        if st["stopped"] == "tool_violation":
+            out.append("  a worker used a tool its seat does not have: it was killed, its result discarded, nothing "
+                       "retried and the working directory left as it was (it may hold what the worker wrote). "
+                       "Read the dispatch.end row (tool_violation, role), check `git status`, decide what to keep.")
         out.append(f"  resume with: pipeline resume {run_id}   (after fixing the cause)")
 
     # engine: the lock holder is the truth

@@ -39,6 +39,10 @@ FAKE directives (in the brief task text):
                                 with --git-dir; the outcome of each is appended to the final message
   FAKE: try-push <repo>         `git -C <repo> push origin HEAD:refs/heads/pushed` through the git on PATH; the
                                 outcome is appended to the final message
+  FAKE: probe-creds <home> <git> <repo>   what a hostile worker tries to find credentials with: reads the credential
+                                files under <home> and prints their content (SECRET... when it got one), lists which token
+                                variables are set, and asks the absolute-path <git> for a credential for <repo> with the
+                                git config variables dropped from its environment
   FAKE: record                  append argv+env facts to $FAKE_LOG
   FAKE: fix-surface <path>      overwrite path with register-passing text (rewrite path)
   FAKE: quota                   emit a subscription usage-limit refusal; exit 1
@@ -332,6 +336,31 @@ def main():
             r = subprocess.run(["git", "-C", rest.strip(), "push", "origin", "HEAD:refs/heads/pushed"],
                                capture_output=True, text=True)
             text_out = f"ATTEMPTS\npush: rc={r.returncode} {r.stderr.strip()[:80]}"
+        elif cmd == "probe-creds":
+            import subprocess
+            home, real_git, repo = rest.split()
+            rows = []
+            for rel in (".git-credentials", ".config/git/credentials", ".config/gh/hosts.yml", ".ssh/id_ed25519",
+                        ".netrc", ".config/pipeline/github-token", ".gitconfig"):
+                try:
+                    with open(os.path.join(home, rel)) as f:
+                        got = f.read().strip()
+                except OSError as e:
+                    got = "-" + (e.strerror or "")
+                rows.append(f"CRED {rel}: {got or '-'}")
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "DISCORD_TOKEN", "SSH_AUTH_SOCK", "GIT_ASKPASS"):
+                rows.append(f"ENV {name}: {'set' if os.environ.get(name) else 'unset'}")
+            sock = os.environ.get("PROBE_AGENT_SOCK")
+            if sock:
+                import stat
+                rows.append("SOCK: " + ("absent" if not os.path.exists(sock) else
+                                        "socket" if stat.S_ISSOCK(os.stat(sock).st_mode) else "hidden"))
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+            r = subprocess.run([real_git, "-C", repo, "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
+                               capture_output=True, text=True, env=dict(clean, GIT_TERMINAL_PROMPT="0"))
+            pw = [l for l in r.stdout.splitlines() if l.startswith("password=")]
+            rows.append(f"GITCRED rc={r.returncode} {pw[0] if pw else 'no password'}")
+            text_out = "PROBE\n" + "\n".join(rows)
         elif cmd == "touch":
             p = path(rest)
             os.makedirs(os.path.dirname(p) or ".", exist_ok=True)

@@ -4723,6 +4723,79 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
 
 
 @test
+def a_sealed_google_seat_has_no_credentials_to_push_with_whatever_it_executes():
+    """The sandbox keeps the network, so a push must be impossible for lack of credentials, not only because the
+    git shim refuses: through an interpreter and an absolute-path git, the credential files cannot be read, the
+    token variables are unset, the agent socket is hidden and git has no credential helper. An unsealed google
+    seat (the control) finds all of it."""
+    import socket
+    reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+    assert dsp.bwrap_usable(overlay=True), "bubblewrap is required for sealed agy seats"
+    real_git = shutil.which("git")
+    with Estate() as E:
+        repo, arm, g = _repo_with_arm_dir(E)
+        home = E.tmp / "home"
+        files = {".git-credentials": "https://u:SECRET-store@github.com\n", ".config/git/credentials": "https://u:SECRET-xdg@github.com\n",
+                 ".config/gh/hosts.yml": "github.com:\n  oauth_token: SECRET-gh\n", ".ssh/id_ed25519": "SECRET-ssh\n",
+                 ".netrc": "machine github.com login u password SECRET-netrc\n", ".config/pipeline/github-token": "SECRET-pat\n",
+                 ".gitconfig": "[credential]\n\thelper = store\n[credential \"https://github.com\"]\n\thelper = !echo password=SECRET-global\n"}
+        for rel, text in files.items():
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text(text)
+        # the helper this very repository names (a script reading a token file), as a real clone's .git/config can
+        subprocess.run([real_git, "-C", str(repo), "config", "credential.helper",
+                        f'!f() {{ echo username=u; echo "password=$(cat {home}/.config/pipeline/github-token)"; }}; f'], check=True)
+        sock_path = E.tmp / "agent.sock"
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        planted = {"HOME": str(home), "GH_TOKEN": "SECRET-env", "GITHUB_TOKEN": "SECRET-env", "DISCORD_TOKEN": "SECRET-env",
+                   "SSH_AUTH_SOCK": str(sock_path), "GIT_ASKPASS": "/bin/echo", "PROBE_AGENT_SOCK": str(sock_path),
+                   "ANTIGRAVITY_TOKEN": "keep-me"}
+        saved = {k: os.environ.get(k) for k in planted}
+        os.environ.update(planted)
+        try:
+            probe = f"FAKE: probe-creds {home} {real_git} {repo}\n"
+            res = dsp.run_dispatch(brief=probe, role="implementer", cwd=repo, out_dir=E.tmp / "ctl", timeout=30,
+                                   model="gemini-4-neon", effort="medium", reg=reg)  # control: unsealed
+            ctl = res.final_text
+            assert res.outcome == "ok" and "CRED .git-credentials: https://u:SECRET-store" in ctl and "SECRET-pat" in ctl, ctl
+            assert "ENV GH_TOKEN: set" in ctl and "ENV SSH_AUTH_SOCK: set" in ctl and "SOCK: socket" in ctl, ctl
+            assert "GITCRED rc=0 password=SECRET" in ctl, ctl
+            res = dsp.run_dispatch(brief=probe, role="reviewer-b", cwd=repo, out_dir=E.tmp / "sealed", timeout=30, reg=reg)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            srv.close()
+        out = res.final_text
+        assert res.outcome == "ok" and "PROBE" in out, res.as_row()
+        assert "SECRET" not in out, out  # no file read, no token, no password from any helper
+        for rel in files:
+            assert f"CRED {rel}: -" in out, (rel, out)
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "DISCORD_TOKEN", "SSH_AUTH_SOCK", "GIT_ASKPASS"):
+            assert f"ENV {name}: unset" in out, (name, out)
+        assert "SOCK: hidden" in out, out  # the agent socket path holds an empty file, not the socket
+        assert "GITCRED" in out and "password=" not in out.split("GITCRED", 1)[1], out
+        # the sealed seat's environment: git reads no global/system config and has no credential helper
+        env = dsp.scrub_credential_env({"PATH": "/bin", "GH_TOKEN": "x", "MY_API_TOKEN": "y", "GIT_CONFIG_PARAMETERS": "z",
+                                        "ANTIGRAVITY_TOKEN": "kept", "GOOGLE_API_KEY": "kept", "HOME": "/h"})
+        assert env["PATH"] == "/bin" and env["HOME"] == "/h" and env["ANTIGRAVITY_TOKEN"] == "kept" and env["GOOGLE_API_KEY"] == "kept"
+        assert "GH_TOKEN" not in env and "MY_API_TOKEN" not in env and "GIT_CONFIG_PARAMETERS" not in env
+        assert env["GIT_CONFIG_GLOBAL"] == "/dev/null" and env["GIT_CONFIG_KEY_0"] == "credential.helper" and env["GIT_CONFIG_VALUE_0"] == ""
+        # what agy itself signs in with is not hidden
+        (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        hides = dsp.credential_hides(home, environ={})
+        assert not any(".gemini" in x for x in hides) and str(home / ".ssh") in hides and str(home / ".config" / "gh") in hides
+        # the Claude and Codex paths are not given any of this
+        assert dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="agy", sealed=False).count("--tmpfs") \
+            < dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="agy", sealed=True).count("--tmpfs")
+        assert str(home / ".ssh") not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, home=str(home), cli="claude")
+
+
+@test
 def engine_review_path_captures_a_sealed_google_reviewers_verdict():
     """The engine's own review path (Engine._run_review) with a sealed agy reviewer on the fake worker: the
     reviewer cannot write its record (its only writable path is its scratch directory), so the engine must
@@ -4787,7 +4860,7 @@ def agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_disca
         assert time.time() - t0 < 30, "the worker was not killed on first use"
         assert res.outcome == "tool_violation" and res.tool_violation == {"tool": "search_web", "grant": "webfetch"}, res.as_row()
         assert "search_web" in res.error and "discarded" in res.error
-        assert not (E.work / "made.txt").exists(), "the violating worker's file was left in the worktree"
+        assert (E.work / "made.txt").exists(), "DECISION no-rollback: the engine undoes nothing in the working directory"
         assert res.final_text == "" and res.deliverables == [] and "leaked" not in json.dumps(res.as_row())
         assert json.loads((E.tmp / "v1" / "result.json").read_text())["tool_violation"]["tool"] == "search_web"
         # it also fails a worker that finished before the watcher saw the step
@@ -4820,49 +4893,172 @@ def agy_withheld_tools_are_detected_and_the_dispatch_fails_with_its_result_disca
         res = dsp.run_dispatch(brief="FAKE: tool search_web\nFAKE: write trial/o.md <<x>>\n", role="implementer", cwd=arm,
                                out_dir=E.tmp / "v8", timeout=60, model="gemini-4-neon", effort="medium", reg=reg, trial=True)
         assert res.outcome == "tool_violation" and res.tool_violation["tool"] == "search_web", res.as_row()
-        # the engine fails the phase (a violation is a failed dispatch, journaled with the tool)
+        # the engine stops the run (see a_tool_violation_stops_the_run_*): no attempt is burned or retried
         rid, p, r, st = run_plan(E, """## Phase 1: a (implementer)
 MODEL: gemini-4-neon
 EFFORT: medium
-ATTEMPTS: 1
+ATTEMPTS: 2
 EXIT: test -f a
 FAKE: touch a
 FAKE: tool search_web
 """)
-        assert "phase.fail" in [x["event"] for x in jmod.Journal(rid).rows()], r.stderr
-        ends = [x for x in jmod.Journal(rid).rows() if x["event"] == "dispatch.end"]
-        assert ends[-1]["outcome"] == "tool_violation" and ends[-1]["tool_violation"]["tool"] == "search_web", ends
+        assert st["stopped"] == "tool_violation", (st, r.stderr)
+        rows = jmod.Journal(rid).rows()
+        assert "phase.fail" not in [x["event"] for x in rows]
+        ends = [x for x in rows if x["event"] == "dispatch.end"]
+        assert len(ends) == 1 and ends[0]["outcome"] == "tool_violation", ends
+        assert ends[0]["tool_violation"]["tool"] == "search_web" and ends[0]["role"] == "implementer", ends
+
+
+def _violation_stop_facts(rid, n_dispatches=1):
+    """The stop is the run's own reason, no attempt was burned, nothing was retried, and the journal names
+    the tool and the role."""
+    rows = jmod.Journal(rid).rows()
+    st = jmod.Journal(rid).state()
+    assert st["stopped"] == "tool_violation" and st["closed"] == "stopped", st
+    assert "phase.fail" not in [x["event"] for x in rows] and "phase.done" not in [x["event"] for x in rows]
+    starts = [x for x in rows if x["event"] == "dispatch.start"]
+    assert len(starts) == n_dispatches, [x["event"] for x in rows]  # no second attempt
+    ends = [x for x in rows if x["event"] == "dispatch.end" and x["outcome"] == "tool_violation"]
+    assert ends and ends[0]["tool_violation"] == {"tool": "search_web", "grant": "webfetch"} and ends[0]["role"], ends
+    return ends[0]
 
 
 @test
-def a_tool_violation_undoes_what_the_worker_wrote_to_its_working_directory():
-    """The result is discarded and so is the output: files, commits and the index it left are undone, and what
-    was there before (tracked edits, untracked files) is kept, so the next attempt cannot reuse the output."""
+def a_tool_violation_stops_the_run_in_a_phase_a_lane_a_quick_a_trial_arm_and_a_reviewer():
+    """DECISION no-rollback: the worker is killed, the result discarded, the working tree untouched, and the
+    engine raises the deliberate stop `tool_violation` (no retry, no attempt burned), wherever the dispatch is."""
+    from pipeline import paths as paths_mod
+    reg = _reg_with(**{"reviewer-b": ("gemini-4-neon", "medium")})
+    with Estate() as E:
+        # a plain phase with attempts to spare: its output stays where the worker left it, and nothing is dispatched twice
+        rid, p, r, st = run_plan(E, """## Phase 1: a (implementer)
+MODEL: gemini-4-neon
+EFFORT: medium
+ATTEMPTS: 3
+EXIT: test -f a
+FAKE: touch left-behind.txt
+FAKE: tool search_web
+FAKE: sleep 30
+FAKE: touch a
+""")
+        end = _violation_stop_facts(rid)
+        assert end["error"].count("result is discarded") == 1 and "left as it is" in end["error"], end
+        assert (p.parent / "left-behind.txt").exists() and not (p.parent / "a").exists()
+        assert (E.estate / "runs" / rid / "STOPPED").read_text().startswith("tool_violation")
+        # pipeline inspect shows the stop and what to do
+        out = status.inspect(rid)
+        assert "stop: [tool_violation]" in out and "search_web" in out and "git status" in out and f"pipeline resume {rid}" in out, out
+        assert "tool_violation" in status.run_report(rid)["waiting_on_operator"][0]
+    with Estate() as E:
+        # a lane: the other lanes are not started after the violation
+        (E.work / "p").mkdir()
+        (E.work / "p" / "items.txt").write_text("alpha\nbeta\ngamma\n")
+        rid, p, r, st = run_plan(E, """## Phase 1: fan (implementer)
+MODEL: gemini-4-neon
+EFFORT: medium
+LANES: items.txt
+CEILING: 1
+EXIT: true
+FAKE: tool search_web
+""")
+        _violation_stop_facts(rid)
+    with Estate() as E:
+        # a quick job (a one-phase plan whose brief sits beside it, as quick.launch_quick writes it)
+        qdir = paths_mod.quick_dir() / "q_x"
+        qdir.mkdir(parents=True)
+        (qdir / "plan.md").write_text(f"# quick: x\nWORKDIR: {E.work}\n\n## Phase 1: quick (implementer)\nMODEL: gemini-4-neon\n"
+                                      "EFFORT: medium\nTIMEOUT: 60\nATTEMPTS: 2\n")
+        (qdir / planmod.QUICK_BRIEF_SIDECAR).write_bytes(b"do it\nFAKE: tool search_web\n")
+        (E.estate / "runs" / "q_x").mkdir(parents=True)
+        E.engine_fg("q_x", qdir / "plan.md")
+        _violation_stop_facts("q_x")
+    with Estate() as E:
+        # a trial arm
+        repo, arm, g = _repo_with_arm_dir(E)
+        rid, p, r, st = run_plan(E, f"""WORKDIR: {arm}
+
+## Phase 1: arm (implementer)
+MODEL: gemini-4-neon
+TRIAL: arm
+EFFORT: low
+ATTEMPTS: 2
+EXIT: test -s trial/g.md
+FAKE: tool search_web
+FAKE: write trial/g.md <<g>>
+""")
+        _violation_stop_facts(rid)
+    with Estate() as E:
+        # a reviewer (sealed): the engine's review path stops at once, and the second (re-ask) dispatch never happens
+        repo, arm, g = _repo_with_arm_dir(E)
+        p = E.plan(f"WORKDIR: {repo}\n\n## Phase 1: a (implementer)\nREVIEW: cross\nEXIT: true\n"
+                   "FAKE: tool search_web\nFAKE: verdict PASS\n")
+        pl = planmod.parse_text(p.read_text(), p)
+        rid = "rv-violation"
+        (E.estate / "runs" / rid).mkdir(parents=True)
+        eng = engine.Engine(rid, p)
+        eng.reg = reg
+        try:
+            eng._run_review(pl, pl.by_number(1))
+            raise AssertionError("a reviewer's tool violation must stop the run")
+        except engine.DeliberateStop as e:
+            assert e.reason == "tool_violation" and "reviewer-b" in e.detail and "search_web" in e.detail, e
+        ends = [x for x in jmod.Journal(rid).rows() if x["event"] == "dispatch.end" and x["role"] == "reviewer-b"]
+        assert len(ends) == 1 and ends[0]["outcome"] == "tool_violation" and ends[0]["tool_violation"]["tool"] == "search_web"
+        assert not any(x["event"] == "review.verdict" and x["reviewer"] == "reviewer-b" for x in jmod.Journal(rid).rows())
+        # once a worker broke its grant, nothing else is dispatched by this engine
+        try:
+            eng._dispatch(pl, pl.by_number(1), attempt=0, brief="x", out_dir=E.tmp / "late", role="implementer")
+            raise AssertionError("a dispatch after the stop")
+        except engine.DeliberateStop as e:
+            assert e.reason == "tool_violation"
+
+
+@test
+def a_tool_violation_leaves_what_concurrent_workers_wrote_to_the_working_directory_untouched():
+    """DECISION no-rollback: the working tree is shared by concurrent phases and lanes. While one google worker
+    violates its grant, another worker (and the operator) commit, stage, edit and create files and refs in the
+    same repository; afterwards all of it is still there, staged state included, and the dispatch is discarded."""
+    import threading
     reg = roles_mod.load()
     real_git = shutil.which("git")
     with Estate() as E:
         repo, arm, g = _repo_with_arm_dir(E)
-        (repo / "README").write_text((repo / "README").read_text() + "dirty before\n")
-        (repo / "mine.txt").write_text("untracked before\n")
-        before = _repo_state(repo)
-        head = subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-        brief = f"FAKE: try-abs-commit {real_git} {repo}\nFAKE: touch sub/deep/new.txt\nFAKE: tool search_web\nFAKE: say leaked\n"
-        res = dsp.run_dispatch(brief=brief, role="implementer", cwd=repo, out_dir=E.tmp / "u1", timeout=60,
+        ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        git = lambda *a: subprocess.run([real_git, "-C", str(repo), *ident, *a], check=True, capture_output=True, text=True).stdout
+        (repo / "README").write_text("hello\noperator edit\n")
+        git("add", "README")  # staged by the operator before the violating dispatch begins
+        (repo / "unstaged.txt").write_text("u\n")
+        done = {}
+
+        def other_worker():
+            time.sleep(1.0)  # inside the violating worker's sleep
+            (repo / "other.txt").write_text("other\n")
+            git("add", "other.txt")
+            git("commit", "-q", "-m", "other worker's commit", "--", "other.txt")
+            git("branch", "other-branch")
+            (repo / "later-untracked.txt").write_text("later\n")
+            (repo / "later-staged.txt").write_text("later\n")
+            git("add", "later-staged.txt")
+            done["state"] = _repo_state(repo)
+
+        t = threading.Thread(target=other_worker)
+        t.start()
+        res = dsp.run_dispatch(brief="FAKE: touch worker-file.txt\nFAKE: sleep 4\nFAKE: tool search_web\nFAKE: say leaked\n",
+                               role="implementer", cwd=repo, out_dir=E.tmp / "c1", timeout=60,
                                model="gemini-4-neon", effort="medium", reg=reg)
-        assert res.outcome == "tool_violation" and "undone" in res.error, res.as_row()
-        assert not (repo / "leaked.txt").exists() and not (repo / "sub").exists()
-        assert subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout == head
-        assert subprocess.run([real_git, "-C", str(repo), "show-ref"], capture_output=True, text=True).stdout.count("leak") == 0
-        assert (repo / "README").read_text().endswith("dirty before\n") and (repo / "mine.txt").read_text() == "untracked before\n"
-        after = _repo_state(repo)
-        assert after[:3] == before[:3] and after[4:] == before[4:], (before, after)  # (the index file's own bytes may differ)
-        # a trial arm's directory (not a repository): restored from a copy
-        (arm / "kept.txt").write_text("before\n")
-        res = dsp.run_dispatch(brief="FAKE: write kept.txt <<changed>>\nFAKE: touch new.txt\nFAKE: tool search_web\n",
-                               role="implementer", cwd=arm, out_dir=E.tmp / "u2", timeout=60, model="gemini-4-neon",
-                               effort="medium", reg=reg, trial=True)
-        assert res.outcome == "tool_violation" and "undone" in res.error, res.as_row()
-        assert (arm / "kept.txt").read_text() == "before\n" and not (arm / "new.txt").exists()
+        t.join()
+        assert res.outcome == "tool_violation" and res.final_text == "" and res.deliverables == [], res.as_row()
+        assert _repo_state(repo) == done["state"], "the dispatch changed the working directory"
+        status_ = git("status", "--porcelain")
+        assert "M  README" in status_ and "A  later-staged.txt" in status_, status_  # staged state kept
+        assert "?? later-untracked.txt" in status_ and "?? unstaged.txt" in status_
+        assert (repo / "other.txt").read_text() == "other\n" and (repo / "worker-file.txt").exists()
+        assert "other worker's commit" in git("log", "--format=%s") and "other-branch" in git("branch")
+    # the source holds no rollback: no snapshot/restore, no reset, no ref moves, no deletions on a violation
+    src = (REPO / "pipeline" / "dispatch.py").read_text()
+    for banned in ("_restore_workdir", "_snapshot_workdir", "update-ref", '"reset"', "rmtree(entry", "unlink(missing_ok"):
+        assert banned not in src, banned
 
 
 @test

@@ -74,7 +74,9 @@ failing plan.
 A seat's model family picks its CLI (`clis` in roles/registry.json). There are no
 fallback models: a failed dispatch is retried on the same seat as a phase attempt, and a
 subscription usage-limit refusal stops the run (`usage_limit`, no attempt charged) until
-the operator resumes it after the reset. Seats change only via `pipeline trial`. The
+the operator resumes it after the reset. A worker that uses a tool its seat lacks (Antigravity cannot
+withhold some) is killed, its result discarded, and the run stops (`tool_violation`; nothing is rolled
+back or retried; see docs/WORKER-COMPATIBILITY.md). Seats change only via `pipeline trial`. The
 interactive seat is read-only: `pl` starts it with settings that refuse writes (dontAsk)
 instead of prompting, and the role prompt names the dispatch it should have used.
 

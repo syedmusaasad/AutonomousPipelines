@@ -38,7 +38,8 @@ GATE_POLL_S = float(os.environ.get("PIPELINE_GATE_POLL_S", "10"))
 MAX_CONCURRENT_PHASES = int(os.environ.get("PIPELINE_MAX_PHASES", "3"))
 EXIT_TIMEOUT_S = int(os.environ.get("PIPELINE_EXIT_TIMEOUT_S", "600"))
 REVIEW_TIMEOUT_S = int(os.environ.get("PIPELINE_REVIEW_TIMEOUT_S", "900"))
-STOP_REASONS = ("burned", "gate_failed", "review_blocking", "config_mismatch", "plan_invalid", "usage_limit")
+STOP_REASONS = ("burned", "gate_failed", "review_blocking", "config_mismatch", "plan_invalid", "usage_limit",
+                "tool_violation")
 ITERATE_STALL_LIMIT = 2  # consecutive no-progress iterations before ITERATE-STALLED
 
 
@@ -73,6 +74,7 @@ class Engine:
         self._stop = threading.Event()
         self._phase_lock = threading.Lock()
         self._running = set()
+        self._halted = None  # the tool-violation stop: once set, no further worker is dispatched
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -361,6 +363,8 @@ class Engine:
 
     def _dispatch(self, plan, ph, *, attempt: int, brief: str, out_dir: Path, env: dict = None, role: str = None,
                   lane: int = None, item: str = None, timeout: int = None, cwd: Path = None) -> dsp.DispatchResult:
+        if self._halted:
+            raise self._halted  # a worker broke its grant: nothing else starts (other lanes, phases, rounds)
         role = role or ph.role
         did = new_id("d")
         s = roles_mod.seat(role, self.reg)
@@ -389,6 +393,16 @@ class Engine:
             # charging the phase an attempt (resume re-runs the same attempt).
             raise DeliberateStop("usage_limit", f"phase {ph.number} ({ph.name}): {model} hit the subscription "
                                                 f"usage limit; {res.error or ''}"[:600])
+        if res.outcome == "tool_violation":
+            # DECISION no-rollback: the worker was killed and its result discarded; the working tree is
+            # shared by concurrent workers, so nothing is undone and nothing is retried (a retry could
+            # reuse what the worker left behind). The operator judges.
+            tv = res.tool_violation or {}
+            self._halted = DeliberateStop("tool_violation", (
+                f"phase {ph.number} ({ph.name}): the {role} worker ({model}) used `{tv.get('tool')}`, which its seat "
+                f"does not have ({tv.get('grant')}: false); it was killed and its result discarded. The working "
+                f"directory was NOT touched: check `git status` for what it left, then resume")[:900])
+            raise self._halted
         return res
 
     def _run_single(self, plan, ph, attempt, failure_text):
