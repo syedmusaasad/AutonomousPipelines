@@ -172,10 +172,14 @@ Checked against the installed binary (`agy --help`, `agy models`):
   the common dir's and submodules' configs) is replaced inside the sandbox by a sanitized copy without
   credential, include and includeIf sections, header, askpass, password, token and helper keys, and without the
   `user:password@` part of any URL (`dispatch.sanitize_git_config`, `repo_config_hides`), and `FETCH_HEAD` is
-  emptied; the operator's files are not touched; (3) agy runs in its own pid namespace (`--unshare-pid`, also
-  for a trial arm): with the host's process table visible, `/proc/1/root` is the host's writable root
+  emptied; the operator's files are not touched; (3) every bwrap sandbox the pipeline builds (Claude arms included) runs in its own pid namespace
+  (`--unshare-pid`) and drops all capabilities (`--cap-drop ALL`, so remount and unmount do not depend on the
+  host's AppArmor profile): with the host's process table visible, `/proc/1/root` is the host's writable root
   directory and walks around every read-only mount. Recorded limits: abstract unix sockets and TCP services on
-  localhost (a docker daemon listening on TCP) stay reachable because the seat needs the network; a socket
+  localhost (a docker daemon listening on TCP) stay reachable because the seat needs the network; a sealed
+  google seat keeps host loopback access, the browser bridge's Chrome debugging endpoint included when the
+  bridge is up (closing it needs network isolation, a larger change); unsealed google trial arms keep access to
+  host service sockets such as the Docker socket (only the sealed seat hides them); a socket
   deeper than the walk depth (4) or beyond its entry cap is not hidden; credentials in other repositories or
   files elsewhere on the host that the seat can read are not hidden. Not changed here: the sealed
   Claude and Codex reviewer paths keep their own rules;

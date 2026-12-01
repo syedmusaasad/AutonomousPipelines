@@ -4855,16 +4855,139 @@ def a_sealed_google_seat_cannot_use_host_services_or_the_repositorys_own_credent
             assert "SECRET" not in (E.tmp / "sealed" / "sanitized-git" / "config.0").read_text()
         finally:
             srv.close()
-        # the pieces: the sanitizer, the socket walk, the pid namespace flag (agy only), nothing for the other CLIs
+        # the pieces: the sanitizer, the socket walk, the pid namespace flag (every sandbox)
         san = dsp.sanitize_git_config(config_before)
         assert "SECRET" not in san and "[core]" in san and "github.com/o/r.git" in san, san
         assert "SECRET-inc" not in san and "[include]" not in san and "[credential]" not in san, san
         assert str(sock_path) in dsp.find_unix_sockets([(str(E.tmp), 1)])
         assert "--unshare-pid" in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy", sealed=True)
         assert "--unshare-pid" in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy")
-        assert "--unshare-pid" not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="claude")
+        assert "--unshare-pid" in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="claude")  # every sandbox
         assert str(sock_path) not in dsp.bwrap_argv(["true"], cwd=repo, tmp_dir=E.tmp, cli="agy")  # an unsealed arm is not sealed
         assert str(sock_path) in dsp.service_socket_hides(E.tmp / "home")
+
+
+@test
+def the_tool_violation_cleanup_kills_the_whole_process_group_not_only_its_leader():
+    """The leader exits on SIGTERM while a child that ignores SIGTERM survives: the cleanup still sends SIGKILL to
+    the group and reports success only when no member of the group is left alive."""
+    with Estate() as E:
+        pidfile = E.tmp / "child.pid"
+        code = ("import os, signal, subprocess, sys, time\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])\n"
+                f"open({str(pidfile)!r}, 'w').write(str(c.pid))\n"
+                "time.sleep(300)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        try:
+            wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), timeout=20)
+            time.sleep(0.5)  # the child has installed its SIGTERM handler
+            child = int(pidfile.read_text())
+            assert dsp._group_alive(proc.pid)
+            assert dsp._kill_group(proc, grace=3, settle=10) is True
+            assert not dsp._group_alive(proc.pid)
+            try:
+                os.kill(child, 0)
+                state = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0]
+                assert state == "Z", f"the child survived the cleanup (state {state})"
+            except (ProcessLookupError, FileNotFoundError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        # a member that cannot be killed is reported, not hidden
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True)
+        real = os.killpg
+        try:
+            os.killpg = lambda pg, sig: None if sig else real(pg, sig)  # signals are swallowed; the probe (0) is real
+            assert dsp._kill_group(proc, grace=0.2, settle=0.5) is False
+        finally:
+            os.killpg = real
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
+
+@test
+def a_tool_violation_outranks_a_usage_limit_stop_that_is_pending_with_it():
+    """Two phases finish together, the first with the usage-limit stop, the second with the tool violation (the
+    engine records it in _halted): the scheduler raises the tool violation, so the operator gets the working-tree
+    review notice."""
+    import threading
+    with Estate() as E:
+        p = E.plan("## Phase 1: a (implementer)\nEXIT: true\n\n## Phase 2: b (implementer)\nAFTER:\nEXIT: true\n")
+        rid = "tv-priority"
+        (E.estate / "runs" / rid).mkdir(parents=True)
+        eng = engine.Engine(rid, p)
+        barrier = threading.Barrier(2)
+
+        def run_phase(plan, ph):
+            barrier.wait(timeout=20)
+            if ph.number == 1:
+                raise engine.DeliberateStop("usage_limit", "quota")
+            eng._halted = engine.DeliberateStop("tool_violation", "agy used search_web")
+            raise eng._halted
+        eng._run_phase = run_phase
+        old = engine.POLL_S
+        engine.POLL_S = 0.5
+        try:
+            eng._loop(planmod.parse_text(p.read_text(), p))
+            raise AssertionError("the loop must stop")
+        except engine.DeliberateStop as e:
+            assert e.reason == "tool_violation", e
+        finally:
+            engine.POLL_S = old
+        # without a violation the usage limit is still what stops the run
+        eng2 = engine.Engine(rid, p)
+        eng2._run_phase = lambda plan, ph: (_ for _ in ()).throw(engine.DeliberateStop("usage_limit", "quota"))
+        engine.POLL_S = 0.2
+        try:
+            eng2._loop(planmod.parse_text(p.read_text(), p))
+            raise AssertionError("the loop must stop")
+        except engine.DeliberateStop as e:
+            assert e.reason == "usage_limit", e
+        finally:
+            engine.POLL_S = old
+
+
+@test
+def every_bwrap_sandbox_drops_all_capabilities_and_has_its_own_pid_namespace():
+    """Claude arms, sealed and unsealed google seats alike, under the real bwrap: no capability (a remount or an
+    unmount cannot depend on the host's AppArmor profile) and no way to the host's root through /proc/1/root."""
+    import tempfile
+    assert dsp.bwrap_usable(), "bubblewrap is required for the sandboxes"
+    with Estate() as E:
+        cwd = E.tmp / "cwd"
+        cwd.mkdir()
+        outside = Path(tempfile.mkdtemp(dir="/var/tmp", prefix="pid-ns-"))
+        try:
+            target = outside / "escaped.txt"
+            probe = ("import os, sys\n"
+                     "caps = [l.split()[1] for l in open('/proc/self/status') if l.startswith('CapEff')][0]\n"
+                     "print('CAPEFF', int(caps, 16))\n"
+                     "try:\n"
+                     "    open('/proc/1/root' + sys.argv[1], 'w').write('x')\n"
+                     "    print('PROC1 wrote')\n"
+                     "except OSError:\n"
+                     "    print('PROC1 refused')\n")
+            # the control: the same probe outside any sandbox writes through /proc/1/root (when this is the host's pid 1)
+            for cli, sealed in (("claude", False), ("agy", False), ("agy", True)):
+                home = E.tmp / f"home-{cli}-{sealed}"
+                home.mkdir()
+                tmp = E.tmp / f"scratch-{cli}-{sealed}"
+                tmp.mkdir()
+                argv = dsp.bwrap_argv([sys.executable, "-c", probe, str(target)], cwd=cwd, tmp_dir=tmp, home=str(home),
+                                      cli=cli, sealed=sealed, config_dir=E.tmp / f"cfg-{cli}-{sealed}")
+                assert "--unshare-pid" in argv and argv[argv.index("--cap-drop") + 1] == "ALL", argv
+                if cli == "agy" and not dsp.bwrap_usable(overlay=True):
+                    continue
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+                assert r.returncode == 0, (cli, sealed, r.stderr)
+                assert "CAPEFF 0" in r.stdout and "PROC1 refused" in r.stdout, (cli, sealed, r.stdout, r.stderr)
+                assert not target.exists(), (cli, sealed)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
 
 
 @test

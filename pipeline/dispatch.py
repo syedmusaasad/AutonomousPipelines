@@ -201,7 +201,8 @@ def bwrap_usable(overlay: bool = False) -> bool:
     if key not in _BWRAP_OK:
         probe = ["--overlay-src", "/etc", "--tmp-overlay", "/etc"] if overlay else []
         try:
-            r = subprocess.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", *probe, "true"],
+            r = subprocess.run([exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--cap-drop", "ALL",
+                                *probe, "true"],
                                capture_output=True, timeout=30)
             _BWRAP_OK[key] = r.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
@@ -236,9 +237,9 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
     /tmp is left as it is (read-only) so the seat can still read what lives there. An unsealed agy
     trial arm gets the same overlay for its state directory, and the files agy would load as
     configuration (hooks.json, mcp_config.json, plugins, skills, settings.json) are read-only whether
-    or not they exist (an empty read-only placeholder stands in for a missing one). A google seat (agy)
-    also gets its own pid namespace: with the host's process table visible, /proc/1/root is the host's
-    root directory, writable for root, and walks around every read-only mount. A sealed google seat
+    or not they exist (an empty read-only placeholder stands in for a missing one). Every sandbox
+    gets its own pid namespace (with the host's process table visible, /proc/1/root is the host's root
+    directory, writable for root, and walks around every read-only mount) and drops all capabilities. A sealed google seat
     keeps the network, so it additionally cannot reach what a host daemon would do on its behalf (every
     unix socket under /run, /tmp and the home directory is hidden: the docker socket first) or read the
     credentials a repository carries (config_dir: where the sanitized copies of the repository's git
@@ -246,9 +247,11 @@ def bwrap_argv(argv: list, *, cwd: Path, tmp_dir: Path, home: str = None, cli: s
     home = Path(home or os.path.expanduser("~"))
     cwd, tmp_dir = Path(cwd).resolve(), Path(tmp_dir).resolve()
     state_names, state_root, state_ro = BWRAP_STATE[cli]
-    out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent", "--new-session"]
-    if cli == "agy":
-        out.insert(out.index("--die-with-parent"), "--unshare-pid")
+    # --cap-drop ALL: no capability inside the sandbox, so it cannot remount or unmount whatever the host's
+    # AppArmor profile says. --unshare-pid (every sandbox): with the host's process table visible,
+    # /proc/1/root is the host's root directory, writable for root, and walks around every read-only mount.
+    out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--cap-drop", "ALL",
+           "--die-with-parent", "--new-session"]
     found = shutil.which(argv[0])
     exe = Path(found).resolve() if found else Path(argv[0])
     under_tmp = lambda p: str(p) == "/tmp" or str(p).startswith("/tmp/")
@@ -827,6 +830,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     # it stops the run for the operator (engine._dispatch raises the deliberate stop `tool_violation`).
     start = now_ts()
     result = DispatchResult(model=model, transcript=str(transcript))
+    proc = None
     try:
         with open(transcript, "wb") as tf, open(feed_path, "rb") as sf:
             proc = subprocess.Popen(argv, stdin=sf, stdout=tf, stderr=subprocess.STDOUT,
@@ -869,8 +873,11 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
         result.tool_violation = {"tool": tool, "grant": grant}
         result.outcome = "tool_violation"
         result.final_text, result.deliverables = "", []
+        killed = ("the worker was killed" if not getattr(proc, "group_survivors", False) else
+                  "the worker's process group could NOT be fully killed (a member is still alive and may still "
+                  "write to the working directory)")
         result.error = (f"tool violation: agy used `{tool}`, which the {role} seat does not have "
-                        f"({grant}: false in the registry); the worker was killed and its result is discarded; "
+                        f"({grant}: false in the registry); {killed} and its result is discarded; "
                         "the working directory was left as it is")
     if result.outcome is None:
         if parsed["quota"] and (result.exit_code != 0 or parsed["agy_failed"]):
@@ -938,7 +945,7 @@ def _wait_watching(proc, transcript: Path, timeout: float, withheld: dict, poll:
             cut = pending.rfind("\n") + 1  # only whole lines
             chunk, pending = pending[:cut], pending[cut:]
             if agy_tool_violation(_agy_tool_names(chunk), withheld):
-                _kill_group(proc)
+                proc.group_survivors = not _kill_group(proc)
                 return proc.poll()
         except OSError:
             pass
@@ -951,18 +958,44 @@ def _wait_watching(proc, transcript: Path, timeout: float, withheld: dict, poll:
             continue
 
 
-def _kill_group(proc):
+def _group_alive(pgid: int) -> bool:
+    """True while any process is still a member of the process group `pgid` (a zombie awaiting reaping counts)."""
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=10)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _kill_group(proc, grace: float = 10, settle: float = 5) -> bool:
+    """Stop the worker's whole process group: SIGTERM, a grace period for the leader, then SIGKILL to the group
+    whether or not the leader has gone (a child can outlive a leader that exits on SIGTERM). True when no member
+    of the group is left alive; False when one survived the SIGKILL, so the caller must not report it killed."""
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
         pass
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=settle)
+    except subprocess.TimeoutExpired:
+        pass
+    deadline = time.monotonic() + settle
+    while _group_alive(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def parse_transcript(path: Path) -> dict:

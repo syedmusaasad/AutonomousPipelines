@@ -177,6 +177,10 @@ class Engine:
                     if isinstance(exc, DeliberateStop):
                         for other in futures.values():
                             other.cancel()
+                        # a tool violation outranks any other stop that is pending with it (a usage limit,
+                        # say): the operator must get the working-tree review notice
+                        if self._halted and exc is not self._halted:
+                            raise self._halted
                         raise exc
                     if exc:
                         failed[n] = repr(exc)

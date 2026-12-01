@@ -1,9 +1,10 @@
 {
- "min_tests": 329,
+ "min_tests": 332,
  "required": [
   "a_sealed_google_seat_cannot_use_host_services_or_the_repositorys_own_credentials",
   "a_sealed_google_seat_has_no_credentials_to_push_with_whatever_it_executes",
   "a_tool_violation_leaves_what_concurrent_workers_wrote_to_the_working_directory_untouched",
+  "a_tool_violation_outranks_a_usage_limit_stop_that_is_pending_with_it",
   "a_tool_violation_stops_the_run_in_a_phase_a_lane_a_quick_a_trial_arm_and_a_reviewer",
   "adopt_does_not_touch_execution_state",
   "adopt_refusals",
@@ -79,6 +80,7 @@
   "engine_review_path_captures_a_sealed_google_reviewers_verdict",
   "engine_runs_a_model_pinned_phase_as_a_trial_arm_with_the_git_protections",
   "engine_runs_phase_and_engine_runs_exit",
+  "every_bwrap_sandbox_drops_all_capabilities_and_has_its_own_pid_namespace",
   "evidence_gate_refuses_unverified_claims",
   "exit_failure_feeds_retry_with_failure_text_then_burns",
   "failed_dispatch_retries_same_seat_never_another_model",
@@ -181,6 +183,7 @@
   "surface_missing_file_fails_honestly",
   "surface_scorer_metrics",
   "surface_scoring_and_one_rewrite_with_specifics",
+  "the_tool_violation_cleanup_kills_the_whole_process_group_not_only_its_leader",
   "timeout_kills_worker_and_counts_as_attempt",
   "trial_agent_is_dispatch_scoped_so_a_later_normal_dispatch_gets_the_production_contract",
   "trial_apply_never_seats_a_quota_fallback",
