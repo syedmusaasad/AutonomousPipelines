@@ -1,7 +1,7 @@
 """UsageAccumulator: standalone accounting for token and cost usage from event streams.
 
 Accumulates usage metrics from worker JSON event streams: Claude Code stream-json
-`result` events, agy `result` events, and legacy
+`result` events, Codex `turn.completed` events, agy `result` events, and legacy
 DevPass `step_finish` events (journals written before the move off DevPass still bench). Each is normalized
 to one step part {id, tokens{total,input,output,reasoning,cache{read,write}}, cost}.
 Maintains separate tracking for provider-reported totals, component breakdowns,
@@ -86,6 +86,19 @@ def normalize_event(event: dict):
         if event.get("total_cost_usd") is not None:
             part["cost"] = event.get("total_cost_usd")
         return _nonneg(part)
+    if t == "turn.completed":  # Codex: one per turn; input_tokens includes cached
+        u = event.get("usage")
+        if not isinstance(u, dict):
+            return None
+        inp, cached = _int(u.get("input_tokens")), _int(u.get("cached_input_tokens")) or 0
+        out, reason = _int(u.get("output_tokens")), _int(u.get("reasoning_output_tokens"))
+        tokens = {"input": None if inp is None else inp - cached, "output": out,
+                  "cache": {"read": cached}}
+        if reason is not None:
+            tokens["reasoning"] = reason
+        if None not in (inp, out):
+            tokens["total"] = inp + out + (reason or 0)
+        return _nonneg({"tokens": tokens})  # Codex reports no cost: telemetry stays incomplete
     return None
 
 

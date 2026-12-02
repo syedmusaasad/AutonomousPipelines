@@ -5,18 +5,23 @@ Each seat's model family picks its CLI (roles.cli_of):
   claude  `claude -p --output-format stream-json --verbose --agent pl-<role>
            --model <model> --effort <effort> --permission-mode dontAsk
            --allowed-tools <grants> --disallowed-tools <denies> ...`
+  codex   `codex exec --json --model <model> -c model_reasoning_effort=<effort>
+           --sandbox read-only | --dangerously-bypass-approvals-and-sandbox
+           --cd <cwd> -o <last-message> -`
   agy     `agy --input-format stream-json --output-format stream-json --model <model>-<effort>
            --dangerously-skip-permissions --disable-slash-commands --settings <deny rules> -p ""`
 
-Both read the brief on stdin (agy: one NDJSON `{"event":"user","message":{"content":...}}`
-line). agy gets the contract and role prompt ahead of the brief, since it has
-no agent files. agy has no read-only mode that holds (its file tools are not confined by --sandbox or --mode),
+All three read the brief on stdin (agy: one NDJSON `{"event":"user","message":{"content":...}}`
+line). Codex and agy get the contract and role prompt ahead of the brief, since they have
+no agent files. Sealed Codex seats run in the read-only sandbox; unsealed ones run
+outside it (workspace-write makes .git read-only) under the generated execpolicy rules.
+agy has no read-only mode that holds (its file tools are not confined by --sandbox or --mode),
 so a sealed agy seat, and every agy trial arm, runs inside the bubblewrap mount namespace
 (bwrap_argv): sealed = nothing writable but its scratch directory (agy's own state sits in a throwaway overlay); an arm
 = its own directory too. Unsealed agy seats run with --dangerously-skip-permissions (headless
 agy cannot prompt) plus deny rules for external posting, which agy still enforces. The JSON
 event stream is written to a transcript file whose mtime is the liveness signal. Tokens and
-cost come from the Claude `result` event or the agy
+cost come from the Claude `result` event, the Codex `turn.completed` events or the agy
 `result` event (agy reports no cost).
 
 Headless Claude Code start-up is kept lean (measured: about 2.4s -> 1.5s per launch on a
@@ -26,7 +31,7 @@ and per-machine prompt sections moved out of the system prompt so every worker s
 one prompt-cache prefix.
 
 PIPELINE_WORKER_BIN overrides both binaries (the suite uses a fake);
-PIPELINE_CLAUDE_BIN / PIPELINE_AGY_BIN override one."""
+PIPELINE_CLAUDE_BIN / PIPELINE_CODEX_BIN / PIPELINE_AGY_BIN override one."""
 
 import fnmatch
 import glob
@@ -46,7 +51,7 @@ from . import roles as roles_mod
 from .util import now_iso, now_ts
 from .usage import UsageAccumulator
 
-DEFAULT_BINS = {"claude": "claude", "agy": "agy"}
+DEFAULT_BINS = {"claude": "claude", "codex": "codex", "agy": "agy"}
 
 # Environment for headless Claude Code workers: skip start-up network round trips that
 # a disposable worker never uses, and keep the operator's claude.ai connectors (mail,
@@ -94,6 +99,30 @@ def build_argv(*, binary: str, cli: str, agent: str, model: str, effort: str, cw
             argv += ["--disallowed-tools", ",".join(perms["deny"])]
         argv += ["--strict-mcp-config", "--no-session-persistence",
                  "--exclude-dynamic-system-prompt-sections"]
+        return argv
+    if cli == "codex":
+        argv = [binary, "exec", "--json", "--model", model_arg(model)]
+        if effort:
+            argv += ["-c", f'model_reasoning_effort="{effort}"']
+        if sealed:
+            argv += ["--sandbox", "read-only"]
+        elif trial:
+            # A trial arm's only writable root is its own directory (the --cd below), so it cannot
+            # stage or commit into the enclosing repository even with an explicit path, nor write
+            # anywhere else; /tmp and $TMPDIR are not writable roots either. Reads are unrestricted
+            # (repository files, read-only git) and network access stays on (researcher arms).
+            argv += ["--sandbox", "workspace-write",
+                     "-c", "sandbox_workspace_write.network_access=true",
+                     "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                     "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true"]
+        else:
+            argv += ["--dangerously-bypass-approvals-and-sandbox"]
+        argv += ["--skip-git-repo-check", "--ephemeral"]
+        if cwd is not None:
+            argv += ["--cd", str(cwd)]
+        if out_dir is not None:
+            argv += ["-o", str(Path(out_dir) / "last-message.md")]
+        argv.append("-")
         return argv
     if cli == "agy":
         argv = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
@@ -494,7 +523,7 @@ def write_trial_agent(role: str, out_dir: Path, reg: dict) -> tuple:
 
 
 def worker_stdin(cli: str, role: str, brief: str, trial: bool = False) -> str:
-    if cli == "agy":
+    if cli in ("codex", "agy"):
         return roles_mod.inline_prompt(role, trial=trial).rstrip() + "\n\n---\n\n" + brief
     return brief
 
@@ -504,7 +533,7 @@ _LIMIT_WORDS = re.compile(r"usage limit|rate limit|hit your limit|limit reached|
 
 def is_quota_error(text: str) -> bool:
     """True when a transcript shows the subscription refused the run for usage limits:
-    a Claude rate_limit_event whose status is "rejected", an error
+    a Claude rate_limit_event whose status is "rejected", a Codex error/turn.failed
     event whose message names a usage or rate limit, or an agy `result` that did not succeed
     (or `error` event) whose error names a quota ("You have exhausted your quota on this model.",
     RESOURCE_EXHAUSTED)."""
@@ -523,7 +552,7 @@ def is_quota_error(text: str) -> bool:
         t = ev.get("type")
         if t == "rate_limit_event" and (ev.get("rate_limit_info") or {}).get("status") == "rejected":
             return True
-        if t == "error":
+        if t in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or ""
             if _LIMIT_WORDS.search(str(msg)):
                 return True
@@ -709,7 +738,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     """Blocking: runs one worker to completion (or timeout). `on_start(pid, transcript)`
     is called right after spawn so the caller can journal dispatch.start. trial=True marks a
     trial arm: it gets the trial contract (never commit), git write commands are refused (a git
-    shim first on PATH; a cwd-only filesystem sandbox: bubblewrap for Claude and agy), and git cannot discover
+    shim first on PATH; a cwd-only filesystem sandbox: bubblewrap for Claude, Codex's own for Codex), and git cannot discover
     a repository above the arm's cwd."""
     reg = reg or roles_mod.load()
     s = roles_mod.seat(role, reg)
@@ -736,7 +765,7 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
     sealed = bool(s.get("sealed"))
     agent, agents_file = s["agent"], None
     if cli == "claude" and trial:
-        agent, agents_file = write_trial_agent(role, out_dir, reg)  # trial contract; the seat may be on agy
+        agent, agents_file = write_trial_agent(role, out_dir, reg)  # trial contract; the seat may be on Codex
     stdin_path = out_dir / "stdin.md"
     stdin_text = worker_stdin(cli, role, brief, trial=trial)
     stdin_path.write_bytes(stdin_text.encode("utf-8"))
@@ -783,7 +812,9 @@ def run_dispatch(*, brief: str, role: str, cwd: Path, out_dir: Path, timeout: in
             full_env["PATH"] = f"{guard_dir.resolve()}{os.pathsep}{full_env.get('PATH', os.defpath)}"
     if trial:
         # Unqualified git finds no repository from the arm's cwd upward, and the git shim (first on
-        # PATH) refuses every write subcommand, explicit repository path or not.
+        # PATH) refuses every write subcommand, explicit repository path or not. Codex arms add a
+        # sandbox whose only writable root is the cwd (build_argv): the barrier for a git that is
+        # not the shim.
         full_env["GIT_CEILING_DIRECTORIES"] = str(Path(cwd).resolve().parent)
         full_env["GIT_OPTIONAL_LOCKS"] = "0"
         guard_dir = install_git_guard(out_dir / "guard-bin", full_env.get("PATH", os.defpath))
@@ -969,7 +1000,7 @@ def _kill_group(proc, grace: float = 10, settle: float = 5) -> bool:
 
 def parse_transcript(path: Path) -> dict:
     """Tokens, cost, session id, final text and executed shell commands from a worker
-    transcript. Reads Claude Code stream-json, agy stream-json and legacy DevPass events."""
+    transcript. Reads Claude Code stream-json, Codex --json, agy stream-json and legacy DevPass events."""
     tokens = {"input": 0, "output": 0, "reasoning": 0, "total": 0}
     empty = {"tokens": tokens, "cost": 0.0, "session_id": None, "final_text": "", "tail": "", "steps": 0,
              "quota": False, "usage": None, "is_error": False, "commands": [], "raw": "", "agy_failed": False,
@@ -1038,6 +1069,15 @@ def parse_transcript(path: Path) -> dict:
             is_error = bool(ev.get("is_error")) or ev.get("subtype") not in (None, "success")
             if isinstance(ev.get("result"), str):
                 result_text = ev["result"]
+        elif t in ("item.completed", "item.started"):  # Codex
+            item = ev.get("item") or {}
+            it = item.get("type") or item.get("item_type")
+            if t == "item.completed" and it in ("agent_message", "assistant_message") and item.get("text"):
+                texts.append(item["text"])
+            elif t == "item.started" and it == "command_execution" and item.get("command"):
+                commands.append(item["command"])
+        elif t == "turn.failed":  # Codex
+            is_error = True
         elif t == "text":  # legacy
             texts.append((ev.get("part") or {}).get("text", ""))
         elif t == "tool_use":  # legacy

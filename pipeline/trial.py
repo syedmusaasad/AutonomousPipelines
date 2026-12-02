@@ -8,7 +8,7 @@
      write to `trial/task<i>/<arm>/`.
   2. Dispatches a sealed reviewer (the first whose family no arm uses) to score each arm against the
      rubric, writing `scores.json` ({task: {A: n, B: n, ...}}). When no reviewer is outside
-     the arms' families (a mixed Claude/Gemini trial), BOTH reviewers score every arm, each in its
+     the arms' families (a mixed Claude/GPT trial), BOTH reviewers score every arm, each in its
      own phase, saving `scores-reviewer-a.json` and `scores-reviewer-b.json` (sealed seats cannot
      write: the phase's CAPTURE: has the engine save their JSON reply); decide() averages
      them per task and arm and records each reviewer's mean. The scorers see only A/B/C
@@ -18,7 +18,7 @@
      then rank by wall clock, then cost. apply() changes the registry only when
      the verdict's chosen arm is the one being applied.
 
-Arms are `model@effort` strings (e.g. `gemini-4-hydrogen@low`). The effort part is
+Arms are `model@effort` strings (e.g. `gpt-5.6-luna@low`). The effort part is
 optional; if absent it defaults to the role's registry effort. `parse_arm(s)`
 splits the string into `(model, effort)` with that default behaviour.
 

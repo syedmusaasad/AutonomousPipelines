@@ -70,6 +70,7 @@ if script not in cmds:
 PY
 command -v claude >/dev/null || echo "bootstrap: install Claude Code: curl -fsSL https://claude.ai/install.sh | bash" >&2
 command -v agy >/dev/null || echo "bootstrap: install Antigravity (agy; the fast-worker, researcher and reviewer-b seats)" >&2
+command -v codex >/dev/null || echo "bootstrap: install Codex: npm install -g @openai/codex (then sign in with codex login)" >&2
 # sentry (systemd --user when available; otherwise a detached loop). --no-sentry is for
 # the characterization suite, which installs into a throwaway HOME.
 if [ "$SENTRY" = 0 ]; then

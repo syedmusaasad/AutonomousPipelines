@@ -372,7 +372,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
     for name, r in reg["roles"].items():
         assert "fallback" not in r and "quota_fallback" not in r, name
         assert not r.get("external_post")
-        assert roles_mod.cli_of(r["model"], reg) in ("claude", "agy"), name
+        assert roles_mod.cli_of(r["model"], reg) in ("claude", "codex", "agy"), name
     assert roles_mod.REVIEWERS == ("reviewer-a", "reviewer-b") and "reviewer" not in reg["roles"]
     for name in roles_mod.REVIEWERS:
         rv = reg["roles"][name]
@@ -395,6 +395,7 @@ def registry_validates_clis_seals_and_retired_fallbacks():
         (lambda b: b["roles"]["implementer"].__setitem__("model", "grok-4-7"), "model with no CLI accepted"),
         (lambda b: b["roles"]["fast-worker"].__setitem__("effort", "ultra"), "bad effort accepted"),
         (lambda b: b["roles"]["interactive"].__setitem__("model", "gemini-4-neon"), "agy interactive accepted"),
+        (lambda b: b["roles"]["interactive"].__setitem__("model", "gpt-6.1-sol"), "codex interactive accepted"),
         (lambda b: b["roles"]["researcher"].__setitem__("model", "llama-5-70b"), "model with no CLI (llama) accepted"),
         (lambda b: b["roles"].pop("reviewer-a"), "missing reviewer-a accepted"),
         (lambda b: b["roles"].pop("reviewer-b"), "missing reviewer-b accepted"),
@@ -420,7 +421,7 @@ def registry_seats_match_operator_choice():
     }
     got = {k: (v["model"], v["effort"]) for k, v in reg["roles"].items()}
     assert got == want, got
-    assert reg["clis"] == {"anthropic": "claude", "google": "agy"}
+    assert reg["clis"] == {"anthropic": "claude", "openai": "codex", "google": "agy"}
     assert "models" not in reg and "provider" not in reg
 
 @test
@@ -4425,19 +4426,13 @@ def _reg_with(**seats):
 @test
 def google_family_maps_to_agy_and_effort_levels_are_validated_per_family():
     reg = roles_mod.load()
-    assert reg["clis"]["google"] == "agy" and roles_mod.CLIS == ("claude", "agy")
+    assert reg["clis"]["google"] == "agy" and roles_mod.CLIS == ("claude", "codex", "agy")
     for m in ("gemini-4-neon", "gemini-4-hydrogen"):
         assert roles_mod.family_of(m, reg) == "google" and roles_mod.cli_of(m, reg) == "agy", m
     assert roles_mod.EFFORTS["agy"] == ("low", "medium", "high", "xhigh")
-    # the other family is untouched, and the retired openai family has no CLI
-    assert roles_mod.cli_of("claude-opus-5-5", reg) == "claude"
-    assert "openai" not in reg["families"] and "openai" not in reg["clis"] and "codex" not in roles_mod.EFFORTS
-    try:
-        roles_mod.cli_of("gpt-6.2-sol", reg)
-    except roles_mod.RegistryError:
-        pass
-    else:
-        raise AssertionError("a gpt model resolved to a CLI")
+    # the other families are untouched: the openai family maps to codex
+    assert roles_mod.cli_of("claude-opus-5-5", reg) == "claude" and roles_mod.cli_of("gpt-6.2-sol", reg) == "codex"
+    assert reg["clis"]["openai"] == "codex" and roles_mod.EFFORTS["codex"] == ("minimal", "low", "medium", "high", "xhigh")
     # seats may sit on agy at its levels (in memory: no seat changes in the registry)
     roles_mod.validate(_reg_with(researcher=("gemini-4-neon", "medium"), **{"fast-worker": ("gemini-4-hydrogen", "low"),
                                                                            "reviewer-b": ("gemini-4-neon", "medium")}))
@@ -4659,7 +4654,7 @@ def sealed_google_reviewer_cannot_write_the_repository_or_commit_and_its_verdict
         # (the verdict capture is tested through the engine's own review path: see
         # engine_review_path_captures_a_sealed_google_reviewers_verdict)
         # a sealed Claude seat is not wrapped: its own sandbox and denies are unchanged
-        for model in ("claude-opus-5-5",):
+        for model in ("claude-opus-5-5", "gpt-6.2-sol"):
             dsp.run_dispatch(brief="FAKE: say hi\n", role="reviewer-a", cwd=repo, out_dir=E.tmp / ("o-" + model),
                              timeout=30, model=model, effort="high", reg=roles_mod.load())
             assert "--ro-bind" not in E.fake_calls()[-1]["argv"]
@@ -5403,3 +5398,220 @@ def agy_bubblewrap_keeps_its_configuration_read_only_and_its_state_writable():
         # the Claude profile is unchanged by the agy one
         argv = dsp.bwrap_argv(["true"], cwd=cwd, tmp_dir=tmp, home=str(home))
         assert str(cwd.resolve()) in argv and str(state) not in argv
+
+
+@test
+def codex_reviewer_argv_is_sealed_read_only_on_stdin():
+    argv = dsp.build_argv(binary="codex", cli="codex", agent="pl-reviewer-b", model="gpt-6.1-sol", effort="high",
+                          cwd=Path("/w"), out_dir=Path("/o"), sealed=True)
+    assert argv[:3] == ["codex", "exec", "--json"] and argv[-1] == "-"
+    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert 'model_reasoning_effort="high"' in argv
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    assert argv[argv.index("--cd") + 1] == "/w" and argv[argv.index("-o") + 1] == "/o/last-message.md"
+    # unsealed codex seats (fast-worker) run outside the sandbox: workspace-write makes .git read-only
+    open_argv = dsp.build_argv(binary="codex", cli="codex", agent="x", model="gpt-6-luna", effort="low")
+    assert "--dangerously-bypass-approvals-and-sandbox" in open_argv and "--sandbox" not in open_argv
+    with Estate() as E:
+        out = E.tmp / "d"
+        # no seat sits on Codex now: the Codex path is exercised through a pinned model on the reviewer seat
+        res = dsp.run_dispatch(brief="FAKE: verdict PASS\n", role="reviewer-b", cwd=E.work, out_dir=out, timeout=30,
+                               model="gpt-6.2-sol", effort="high")
+        assert res.outcome == "ok" and res.final_text.startswith("VERDICT: PASS"), res.as_row()
+        assert res.tokens["total"] == 1234 and res.model == "gpt-6.2-sol"
+        call = E.fake_calls()[-1]
+        assert call["cli"] == "codex" and call["agent"] == "pl-reviewer-b" and call["variant"] == "high"
+        assert "Headless worker contract" in call["brief"] and call["brief"].rstrip().endswith("FAKE: verdict PASS")
+
+
+@test
+def usage_limit_signature_from_claude_and_codex_events():
+    rejected = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1794056400}})
+    allowed = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1794056400}})
+    assert dsp.is_quota_error(rejected) and not dsp.is_quota_error(allowed)
+    assert dsp.quota_reset(rejected) == "2026-11-07T13:00:00Z"
+    assert dsp.is_quota_error(json.dumps({"type": "error", "message": "You've hit your usage limit. Try again in 3 hours."}))
+    assert dsp.is_quota_error(json.dumps({"type": "turn.failed", "error": {"message": "rate limit reached"}}))
+    assert not dsp.is_quota_error(json.dumps({"type": "turn.failed", "error": {"message": "exit 1"}}))
+    assert not dsp.is_quota_error("")
+    # the retired DevPass 402 shape is not a subscription limit
+    assert not dsp.is_quota_error(json.dumps({"type": "error", "part": {"error": {"data": {"statusCode": 402, "message": "premium-tier allowance"}}}}))
+
+
+@test
+def trial_claude_arm_runs_for_a_codex_seat_and_codex_arm_for_a_claude_seat():
+    reg = roles_mod.load()
+    assert reg["roles"]["researcher"]["model"].startswith("gemini-")    # Antigravity seat
+    assert reg["roles"]["implementer"]["model"].startswith("claude-")   # Claude seat
+    reg_text = roles_mod.REGISTRY.read_text()
+    os.environ["FAKE_REQUIRE_AGENT"] = "1"
+    try:
+        with Estate() as E:
+            roles_mod.write_agents(E.agents)
+            before = {f.name: f.read_text() for f in E.agents.iterdir()}
+            assert "pl-researcher.md" not in before
+            # Claude arm for a seat on Codex: needs an agent file nobody rendered globally
+            res = dsp.run_dispatch(brief="FAKE: touch trial/a.txt\n", role="researcher", cwd=E.work,
+                                   out_dir=E.tmp / "d1", timeout=30, model="claude-sonnet-5-5", effort="high", reg=reg, trial=True)
+            assert res.outcome == "ok", res.as_row()
+            call = E.fake_calls()[-1]
+            assert call["cli"] == "claude" and call["agent"] == "pl-trial-researcher" and call["variant"] == "high"
+            assert call["agent_src"] == "--agents" and call["agent_never_commit"]
+            defs = json.loads((E.tmp / "d1" / "agents.json").read_text())
+            assert list(defs) == ["pl-trial-researcher"] and "Headless worker contract" in defs["pl-trial-researcher"]["prompt"]
+            assert "gpt-" not in json.dumps(defs)  # carries no model: the argv pins it
+            # a second arm on another model gets the same arm-independent definition
+            res = dsp.run_dispatch(brief="FAKE: say hi\n", role="researcher", cwd=E.work, out_dir=E.tmp / "d2",
+                                   timeout=30, model="claude-haiku-5-5", effort="low", reg=reg, trial=True)
+            assert res.outcome == "ok" and (E.tmp / "d2" / "agents.json").read_text() == (E.tmp / "d1" / "agents.json").read_text()
+            # Codex arm for a seat on Claude: no agent file involved at all
+            res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=E.work, out_dir=E.tmp / "d3",
+                                   timeout=30, model="gpt-6.1-sol", effort="medium", reg=reg, trial=True)
+            assert res.outcome == "ok", res.as_row()
+            call = E.fake_calls()[-1]
+            assert call["cli"] == "codex" and call["agent"] == "pl-implementer" and call["variant"] == "medium"
+            # a Claude seat's Claude arm gets the trial agent too (the user-level one says "commit")
+            res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=E.work, out_dir=E.tmp / "d4",
+                                   timeout=30, model="claude-opus-5-5", effort="high", reg=reg, trial=True)
+            assert res.outcome == "ok" and E.fake_calls()[-1]["agent_src"] == "--agents"
+            # nothing is written into the working directory, the user-level agents directory or the registry; no drift
+            assert not (E.work / ".claude").exists()
+            assert {f.name: f.read_text() for f in E.agents.iterdir()} == before
+            assert roles_mod.drift(E.agents) == [] and roles_mod.REGISTRY.read_text() == reg_text
+    finally:
+        del os.environ["FAKE_REQUIRE_AGENT"]
+
+
+@test
+def usage_normalizes_claude_result_and_codex_turns():
+    from pipeline.usage import UsageAccumulator
+    acc = UsageAccumulator()
+    result = json.dumps({"type": "result", "session_id": "s1", "total_cost_usd": 0.5,
+                         "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100,
+                                   "cache_read_input_tokens": 1000, "output_tokens": 50,
+                                   "output_tokens_details": {"thinking_tokens": 20}}})
+    acc.feed_line(result)
+    acc.feed_line(result)  # same session's result is counted once
+    snap = acc.snapshot()
+    assert (snap["input"], snap["output"], snap["reasoning"]) == (10, 30, 20)
+    assert (snap["cache_read"], snap["cache_write"], snap["provider_total"]) == (1000, 100, 1160)
+    assert snap["cost"] == 0.5 and snap["steps"] == 1
+    acc = UsageAccumulator()
+    for _ in range(2):  # one turn.completed per codex turn; both count
+        acc.feed_line(json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 500, "cached_input_tokens": 300, "output_tokens": 40, "reasoning_output_tokens": 15}}))
+    snap = acc.snapshot()
+    assert (snap["input"], snap["cache_read"], snap["output"], snap["reasoning"]) == (400, 600, 80, 30)
+    assert snap["steps"] == 2 and snap["cost"] == 0 and snap["telemetry_complete"] is False
+
+
+@test
+def codex_transcript_yields_commands_text_and_failure():
+    with Estate() as E:
+        t = E.tmp / "codex.jsonl"
+        t.write_text("\n".join(json.dumps(e) for e in [
+            {"type": "thread.started", "thread_id": "th_1"},
+            {"type": "item.started", "item": {"id": "i1", "type": "command_execution", "command": "python3 tests/run.py"}},
+            {"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "VERDICT: PASS\n\nok"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1}},
+        ]) + "\n")
+        p = dsp.parse_transcript(t)
+        assert p["session_id"] == "th_1" and p["commands"] == ["python3 tests/run.py"]
+        assert p["final_text"].startswith("VERDICT: PASS") and p["is_error"] is False
+        assert p["tokens"]["total"] == 10 and engine.ran_commands(t) == ["python3 tests/run.py"]
+        t.write_text(json.dumps({"type": "turn.failed", "error": {"message": "boom"}}) + "\n")
+        assert dsp.parse_transcript(t)["is_error"] is True
+
+
+@test
+def codex_researcher_seat_inlines_contract_and_reports_quota():
+    reg = roles_mod.load()
+    assert roles_mod.seat("researcher", reg)["cli"] == "agy"  # the Codex path runs through a pinned model
+    with Estate() as E:
+        out = E.tmp / "researcher"
+        res = dsp.run_dispatch(brief="FAKE: ran grep -r x .\nFAKE: touch notes.md\n", role="researcher",
+                               cwd=E.work, out_dir=out, timeout=30, model="gpt-6.2-sol", effort="medium")
+        assert res.outcome == "ok" and res.model == "gpt-6.2-sol", res.as_row()
+        assert res.tokens == {"input": 1000, "output": 200, "reasoning": 34, "total": 1234}
+        assert res.session_id == "ses_fake" and (E.work / "notes.md").exists()
+        assert engine.ran_commands(out / "transcript.jsonl") == ["grep -r x ."]
+        call = E.fake_calls()[-1]
+        assert call["cli"] == "codex" and call["agent"] == "pl-researcher" and call["variant"] == "medium"
+        assert "Headless worker contract" in call["brief"]
+        res = dsp.run_dispatch(brief="FAKE: quota\n", role="document-writer", cwd=E.work, out_dir=E.tmp / "docq", timeout=30)
+        assert res.outcome == "quota", res.as_row()
+
+
+@test
+def codex_rules_forbid_external_posting_and_drift_guard():
+    text = roles_mod.codex_rules()
+    assert 'prefix_rule(pattern = ["gh", "pr", "create"], decision = "forbidden"' in text
+    assert 'prefix_rule(pattern = ["curl", "-X", "POST"], decision = "forbidden"' in text
+    assert '"git"' not in text
+    with Estate() as E:
+        d = E.tmp / "rules"
+        assert roles_mod.codex_rules_drift(d) == [str(d / "pipeline.rules")]
+        roles_mod.write_codex_rules(d)
+        assert roles_mod.codex_rules_drift(d) == []
+
+
+@test
+def codex_usage_excludes_cached_input_and_is_never_negative():
+    from pipeline.usage import UsageAccumulator
+    ev = json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 200, "reasoning_output_tokens": 34}})
+    acc = UsageAccumulator()
+    acc.feed_line(ev)
+    s = acc.snapshot()
+    assert (s["input"], s["output"], s["reasoning"]) == (600, 200, 34), s
+    assert s["cache_read"] == 400 and s["provider_total"] == 1234, s
+    with Estate() as E:
+        t = E.tmp / "codex.jsonl"
+        t.write_text(ev + "\n")
+        p = dsp.parse_transcript(t)
+        assert p["tokens"] == {"input": 600, "output": 200, "reasoning": 34, "total": 834}, p["tokens"]
+        assert p["usage"]["provider_total"] == 1234 and p["usage"]["cache_read_tokens"] == 400
+        assert all(v >= 0 for v in p["tokens"].values())
+
+
+@test
+def codex_arm_runs_in_its_own_workspace_write_sandbox_and_production_runs_outside_it():
+    reg = roles_mod.load()
+    with Estate() as E:
+        arm = E.tmp / "arm"
+        arm.mkdir()
+        res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=arm, out_dir=E.tmp / "o1", timeout=30,
+                               model="gpt-6.1-sol", effort="low", reg=reg, trial=True)
+        assert res.outcome == "ok", res.as_row()
+        call = E.fake_calls()[-1]
+        argv = call["argv"]
+        assert call["cli"] == "codex" and "--dangerously-bypass-approvals-and-sandbox" not in argv
+        assert argv[argv.index("--sandbox") + 1] == "workspace-write"
+        assert "sandbox_workspace_write.network_access=true" in argv
+        assert "sandbox_workspace_write.exclude_slash_tmp=true" in argv
+        assert argv[argv.index("--cd") + 1] == str(arm.resolve())
+        assert call["GIT_CEILING"] == str(arm.resolve().parent) and "NEVER commit" in call["brief"]
+        res = dsp.run_dispatch(brief="FAKE: say hi\n", role="implementer", cwd=arm, out_dir=E.tmp / "o2", timeout=30,
+                               model="gpt-6.1-sol", reg=reg)
+        argv = E.fake_calls()[-1]["argv"]
+        assert "--dangerously-bypass-approvals-and-sandbox" in argv and "--sandbox" not in argv
+
+
+@test
+def codex_argv_effort_and_cli_choice_and_plan_effort_levels():
+    reg = roles_mod.load()
+    c = dsp.build_argv(binary="claude", cli="claude", agent="pl-implementer", model="claude-sonnet-5-5", effort="high")
+    x = dsp.build_argv(binary="codex", cli="codex", agent="pl-reviewer-b", model="gpt-6.1-sol", effort="xhigh")
+    assert c[1] == "-p" and x[1] == "exec" and x[x.index("-c") + 1] == 'model_reasoning_effort="xhigh"'
+    assert roles_mod.cli_of("gpt-6.1-sol", reg) == "codex" and roles_mod.cli_of("gemini-4-neon", reg) == "agy"
+    from pipeline import workflows as wf
+    saved = roles_mod.EFFORTS
+    roles_mod.EFFORTS = {**saved, "codex": tuple(e for e in saved["codex"] if e != "xhigh")}
+    try:
+        with Estate() as E:
+            p = E.work / "p.md"
+            p.write_text("## Phase 1: a (implementer)\nMODEL: gpt-6.1-sol\nEFFORT: xhigh\nEXIT: true\n")
+            fails = wf.check_plan(p)
+            assert len(fails) == 1 and "not accepted by codex" in fails[0], fails
+    finally:
+        roles_mod.EFFORTS = saved

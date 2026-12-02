@@ -1,15 +1,15 @@
 # Worker CLI compatibility
 
-Date: 2026-11-07. Installed: Claude Code 2.1.319.
+Date: 2026-12-02. Installed: Claude Code 2.1.319, codex-cli 0.173.0 (argv flags re-checked against `codex exec --help`: unchanged).
 
 DevPass Code is retired. A seat's model family picks its CLI (`clis` in
-roles/registry.json): anthropic seats run on Claude Code, google
+roles/registry.json): anthropic seats run on Claude Code, openai seats on Codex, google
 seats on Antigravity (`agy`, 1.5.20).
 
 Seats today (DECISION gemini-seats, 2026-11-30): fast-worker (gemini-4-hydrogen low), researcher
 (gemini-4-neon medium) and reviewer-b (gemini-4-neon medium, sealed) run on Antigravity; the six
-Claude seats run on Claude Code. The pipeline has no Codex backend (DECISION codex-removal, 2026-12-01;
-the codex binary and the operator's login stay installed but the pipeline never runs them).
+Claude seats run on Claude Code. No seat runs on Codex yet (restored 2026-12-02 alongside Antigravity;
+the Codex path is exercised in the suite through pinned models).
 
 ## Claude Code seats (`claude -p`)
 
@@ -56,16 +56,34 @@ system prompt, so dispatches share one cached prompt prefix.
 `--bare` would skip more start-up work, but it reads only `ANTHROPIC_API_KEY`, never
 the subscription's OAuth login, so it is not used.
 
-## Reviewers
+## Codex seats (`codex exec`)
 
-There are two sealed reviewers, and a reviewed phase dispatches both in parallel.
-reviewer-b (Antigravity, see the Google seats below) is sealed in the bubblewrap read-only
-sandbox. reviewer-a (Claude Code) runs under `--permission-mode dontAsk` with Edit, Write,
-NotebookEdit and the sealed shell commands (`git commit`, `git push`, `rm`, `mv`) denied; it
-has a rendered agent file like every Claude seat. For each, the engine saves the final
-message as that reviewer's `$REVIEW_OUT/review.md`, after deleting any earlier record, so
-only that dispatch's answer counts. Either reviewer can block. An `error` event that names
-a usage or rate limit counts as a usage limit.
+```
+codex exec --json --model gpt-6.1-sol -c model_reasoning_effort="high"
+  --sandbox read-only --skip-git-repo-check --ephemeral --cd <cwd> -o <dir>/last-message.md -
+```
+
+- Codex has no agent files: the contract and role prompt lead the stdin prompt,
+  followed by the brief.
+- Unsealed seats run with `--dangerously-bypass-approvals-and-sandbox`
+  instead of `--sandbox read-only`. Codex's `workspace-write` sandbox makes `.git`
+  read-only, so `git commit` failed with an `index.lock` error when tested. External
+  posting is refused by the generated execpolicy file `~/.codex/rules/pipeline.rules`
+  (`prefix_rule ... decision = "forbidden"`). Verified: a forbidden command was
+  rejected before execution even with the sandbox bypassed, and `codex execpolicy
+  check` marks `gh pr create` and `curl -X POST` forbidden while `git commit` passes.
+  The rules file is global, so it also applies to Codex sessions you start yourself.
+- There are two sealed reviewers, and a reviewed phase dispatches both in parallel.
+  reviewer-b (now Antigravity, see the Google seats below) is sealed in the bubblewrap read-only
+  sandbox; a Codex reviewer would be sealed in a read-only sandbox (verified with `codex sandbox`:
+  reads work, writes fail with "Read-only file system"). reviewer-a (Claude Code) runs
+  under `--permission-mode dontAsk` with Edit, Write, NotebookEdit and the sealed shell
+  commands (`git commit`, `git push`, `rm`, `mv`) denied; it has a rendered agent file
+  like every Claude seat. For each, the engine saves the final message as that
+  reviewer's `$REVIEW_OUT/review.md`, after deleting any earlier record, so only that
+  dispatch's answer counts. Either reviewer can block.
+- Tokens come from `turn.completed` events. Codex reports no cost. An `error` or
+  `turn.failed` event that names a usage or rate limit counts as a usage limit.
 
 ## Google seats (`agy`)
 
@@ -85,7 +103,7 @@ Checked against the installed binary (`agy --help`, `agy models`):
 - The brief goes on stdin as one NDJSON line, `{"event":"user","message":{"content":"..."}}`,
   with `-p ""` (`-p` needs an argument, and a non-empty one is refused next to
   `--input-format stream-json`). Plain-text stdin is not read. This avoids the 128 KiB argv limit.
-- agy has no agent files: the contract and role prompt lead the brief.
+- agy has no agent files: the contract and role prompt lead the brief, as for Codex.
 - Output is `init`, `step_update` and `result` events. The final message is
   `result.response`; shell commands are the DONE `run_command` steps; tokens are
   `result.usage` (`input_tokens` is the fresh input, `cache_read_tokens` is separate,
@@ -170,12 +188,12 @@ Checked against the installed binary (`agy --help`, `agy models`):
   host service sockets such as the Docker socket (only the sealed seat hides them); a socket
   deeper than the walk depth (4) or beyond its entry cap is not hidden; credentials in other repositories or
   files elsewhere on the host that the seat can read are not hidden. Not changed here: the sealed
-  Claude reviewer path keeps its own rules;
+  Claude and Codex reviewer paths keep their own rules;
   a trial arm's is writable and sits below the repository, with the git shim and
   `GIT_CEILING_DIRECTORIES` as for the other families. Without a usable `bwrap` the
   dispatch fails closed. Reads, network and the process table are untouched, so the
   researcher's web access and `pipeline` commands work.
-- The final message is the review record or the CAPTURE JSON, exactly as for the Claude seats.
+- The final message is the review record or the CAPTURE JSON, exactly as for Codex.
 - Browser bridge: the researcher and fast-worker (grant `browser`) read Glassdoor and Blind with
   `pipeline browser fetch <url>` through their shell. The dispatch sets `PIPELINE_ROLE` for every CLI
   (`pipeline.browser.role_allowed` reads it) and an unsealed agy seat has the shell and the network, so the
