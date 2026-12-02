@@ -4,10 +4,9 @@ A plan-driven engine that dispatches headless coding workers. The operator talks
 interactive agent; everything else is machinery. Work outside the journal did not happen.
 
 Workers run on three CLIs: Claude Code (`claude -p`, a Claude subscription) for the
-Anthropic seats, Codex (`codex exec`, a ChatGPT subscription) for OpenAI seats (`gpt-*`; none seated yet) and
+Anthropic seats, Codex (`codex exec`, a ChatGPT subscription) for OpenAI seats (`gpt-*`: fast-worker) and
 Antigravity (`agy -p`, a Google sign-in) for the Google seats (`gemini-4-neon`,
-`gemini-4-hydrogen`): fast-worker, researcher and reviewer-b sit on Antigravity. No seat
-sits on Codex yet; the backend is installed and tested.
+`gemini-4-hydrogen`): lane-worker, researcher and reviewer-b sit on Antigravity.
 
 ## Install
 
@@ -16,8 +15,8 @@ git clone <this repo> && cd pipeline
 ./bootstrap.sh
 export PATH="$HOME/.system/bin:$PATH"
 claude          # sign in once (Claude subscription)
-agy             # sign in once (Antigravity CLI; fast-worker, researcher, reviewer-b)
-codex login     # sign in once (Codex CLI: npm install -g @openai/codex; ChatGPT subscription)
+agy             # sign in once (Antigravity CLI; lane-worker, researcher, reviewer-b)
+codex login     # sign in once (Codex CLI: npm install -g @openai/codex; ChatGPT subscription; fast-worker)
 pl              # the interactive seat
 ```
 
@@ -63,14 +62,14 @@ failing plan.
 | Role | CLI | Model | Effort |
 |---|---|---|---|
 | interactive | claude | claude-fable-5-2 | medium |
-| implementer | claude | claude-sonnet-5-5 | high |
-| fast-worker | agy | gemini-4-hydrogen | low |
-| lane-worker | claude | claude-haiku-5-5 | low |
-| researcher | agy | gemini-4-neon | medium |
-| document-writer | claude | claude-sonnet-5-5 | high |
-| frontend-worker | claude | claude-sonnet-5-5 | high |
-| reviewer-a | claude | claude-opus-5-5 | high |
-| reviewer-b | agy | gemini-4-neon | medium |
+| implementer | claude | claude-fable-5-2 | medium |
+| fast-worker | codex | gpt-6.2-sol | low |
+| lane-worker | agy | gemini-4-hydrogen | medium |
+| researcher | agy | gemini-4-neon | high |
+| document-writer | claude | claude-sonnet-5-5 | xhigh |
+| frontend-worker | claude | claude-fable-5-2 | medium |
+| reviewer-a | claude | claude-opus-5-5 | xhigh |
+| reviewer-b | agy | gemini-4-neon | high |
 
 A seat's model family picks its CLI (`clis` in roles/registry.json). There are no
 fallback models: a failed dispatch is retried on the same seat as a phase attempt, and a

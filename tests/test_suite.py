@@ -411,13 +411,13 @@ def registry_validates_clis_seals_and_retired_fallbacks():
 
 @test
 def registry_seats_match_operator_choice():
-    """DECISION gemini-seats (2026-11-30): the operator's seats, verbatim (the six Claude seats unchanged)."""
+    """DECISION lineup (2026-12-02): the benchmark-backed seats, verbatim (interactive unchanged)."""
     reg = roles_mod.load()
     want = {
-        "interactive": ("claude-fable-5-2", "medium"), "implementer": ("claude-sonnet-5-5", "high"),
-        "fast-worker": ("gemini-4-hydrogen", "low"), "lane-worker": ("claude-haiku-5-5", "low"),
-        "researcher": ("gemini-4-neon", "medium"), "document-writer": ("claude-sonnet-5-5", "high"),
-        "frontend-worker": ("claude-sonnet-5-5", "high"), "reviewer-a": ("claude-opus-5-5", "high"), "reviewer-b": ("gemini-4-neon", "medium"),
+        "interactive": ("claude-fable-5-2", "medium"), "implementer": ("claude-fable-5-2", "medium"),
+        "fast-worker": ("gpt-6.2-sol", "low"), "lane-worker": ("gemini-4-hydrogen", "medium"),
+        "researcher": ("gemini-4-neon", "high"), "document-writer": ("claude-sonnet-5-5", "xhigh"),
+        "frontend-worker": ("claude-fable-5-2", "medium"), "reviewer-a": ("claude-opus-5-5", "xhigh"), "reviewer-b": ("gemini-4-neon", "high"),
     }
     got = {k: (v["model"], v["effort"]) for k, v in reg["roles"].items()}
     assert got == want, got
@@ -992,7 +992,7 @@ FAKE: verdict-by-agent a=PASS b=CONCERNS
             assert d in denied, d
         assert "Edit" not in a_argv[a_argv.index("--allowed-tools") + 1].split(",")
         assert "--sandbox" not in a_argv
-        assert b_argv[b_argv.index("--model") + 1] == "gemini-4-neon-medium"
+        assert b_argv[b_argv.index("--model") + 1] == "gemini-4-neon-high"
         assert "--sandbox" not in b_argv and "--disallowed-tools" not in b_argv
         # each record is the reviewer's own final message
         for name, verdict in (("reviewer-a", "PASS"), ("reviewer-b", "CONCERNS")):
@@ -1644,9 +1644,9 @@ def sentry_never_restarts_config_mismatch_or_review_blocking():
 def config_mismatch_is_deliberate_stop():
     with Estate() as E:
         roles_mod.write_agents(E.agents)
-        f = E.agents / "pl-lane-worker.md"
+        f = E.agents / "pl-implementer.md"
         f.write_text(f.read_text() + "\n# drift\n")
-        p = E.plan("## Phase 1: a (lane-worker)\nFAKE: touch a\n")
+        p = E.plan("## Phase 1: a (implementer)\nFAKE: touch a\n")
         rid = "cfg1"
         (E.estate / "runs" / rid).mkdir(parents=True)
         del os.environ["PIPELINE_WORKER_BIN"]  # the drift check is skipped under the fake worker; force it

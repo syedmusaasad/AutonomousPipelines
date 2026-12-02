@@ -6,10 +6,11 @@ DevPass Code is retired. A seat's model family picks its CLI (`clis` in
 roles/registry.json): anthropic seats run on Claude Code, openai seats on Codex, google
 seats on Antigravity (`agy`, 1.5.20).
 
-Seats today (DECISION gemini-seats, 2026-11-30): fast-worker (gemini-4-hydrogen low), researcher
-(gemini-4-neon medium) and reviewer-b (gemini-4-neon medium, sealed) run on Antigravity; the six
-Claude seats run on Claude Code. No seat runs on Codex yet (restored 2026-12-02 alongside Antigravity;
-the Codex path is exercised in the suite through pinned models).
+Seats today (DECISION lineup, 2026-12-02): lane-worker (gemini-4-hydrogen medium), researcher
+(gemini-4-neon high) and reviewer-b (gemini-4-neon high, sealed) run on Antigravity; implementer and
+frontend-worker (claude-fable-5-2 medium), document-writer (claude-sonnet-5-5 xhigh) and reviewer-a
+(claude-opus-5-5 xhigh, sealed) run on Claude Code, as does the interactive seat; fast-worker
+(gpt-6.2-sol low) runs on Codex (smoke-tested through the dispatch path on 2026-12-02).
 
 ## Claude Code seats (`claude -p`)
 

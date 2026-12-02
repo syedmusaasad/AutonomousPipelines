@@ -227,7 +227,7 @@ FAKE: verdict PASS
             self.assertNotEqual(calls["pl-reviewer-a"]["REVIEW_OUT"], calls["pl-reviewer-b"]["REVIEW_OUT"])
             self.assertEqual((calls["pl-reviewer-a"]["cli"], calls["pl-reviewer-b"]["cli"]), ("claude", "agy"))
             b_argv = calls["pl-reviewer-b"]["argv"]
-            self.assertEqual(b_argv[b_argv.index("--model") + 1], "gemini-4-neon-medium")
+            self.assertEqual(b_argv[b_argv.index("--model") + 1], "gemini-4-neon-high")
             self.assertNotIn("--sandbox", b_argv)
             self.assertNotIn("--sandbox", calls["pl-reviewer-a"]["argv"])
 
